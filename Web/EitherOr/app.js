@@ -2,6 +2,8 @@
 
 const MAX_PLAYERS = 24;
 const STORAGE_PREFIX = "either-or:";
+const TOWER_BLOCKS = ["3", "-2", "+5", "-7", "+7", "×3", "×5", "+3", "5", "+2", "-5", "2", "-3", "7", "×2", "×7"];
+const POKER_MEMORY_DURATION = 30_000;
 const peerConfig = {
   debug: 1
 };
@@ -126,6 +128,7 @@ let ownChoice = null;
 let timerHandle = null;
 let rectangleRoundTimer = null;
 let cubeUnlockTimer = null;
+let pokerMemoryTimer = null;
 
 function createToken() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -432,6 +435,7 @@ function resolveDecision() {
 
 function startMinigame(type) {
   if (!lobbyState) return;
+  clearTimeout(pokerMemoryTimer);
   lobbyState.phase = `MINIGAME_${type.toUpperCase()}`;
   lobbyState.minigame = {
     type,
@@ -456,6 +460,7 @@ function startMinigame(type) {
   if (type === "rectangles") startNextRectangleRound(lobbyState.minigame);
   if (type === "tower") {
     lobbyState.minigame.target = 10 + Math.floor(Math.random() * 90);
+    lobbyState.minigame.towers = [shuffle(TOWER_BLOCKS), [], [], []];
   }
   if (type === "cubes") {
     const cells = createCubeStructure();
@@ -464,7 +469,12 @@ function startMinigame(type) {
     lobbyState.cubeCount = cells.length;
   }
   if (type === "poker") {
-    lobbyState.minigame.cards = createPokerDeck().sort(() => Math.random() - 0.5).slice(0, 16);
+    const deck = createPokerDeck();
+    lobbyState.minigame.cards = deck.slice(0, 16);
+    lobbyState.minigame.community = deck.slice(16, 19);
+    lobbyState.minigame.cardsRevealed = true;
+    lobbyState.minigame.communityRevealed = false;
+    lobbyState.minigame.memoryDeadline = Date.now() + POKER_MEMORY_DURATION;
   }
 
   lobbyState.eventLog ||= [];
@@ -472,6 +482,7 @@ function startMinigame(type) {
   saveHostState();
   broadcastState();
   showGame();
+  if (type === "poker") schedulePokerMemoryPhase();
 }
 
 function createPokerDeck() {
@@ -482,6 +493,41 @@ function createPokerDeck() {
     for (const rank of ranks) deck.push({ suit, rank });
   }
   return deck.sort(() => Math.random() - 0.5);
+}
+
+function shuffle(items) {
+  const shuffled = [...items];
+  for (let index = shuffled.length - 1; index > 0; index--) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [shuffled[index], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[index]];
+  }
+  return shuffled;
+}
+
+function schedulePokerMemoryPhase() {
+  const game = lobbyState?.minigame;
+  if (!isHost || game?.type !== "poker" || !game.cardsRevealed || game.resolved) return;
+  clearTimeout(pokerMemoryTimer);
+  pokerMemoryTimer = setTimeout(() => {
+    const currentGame = lobbyState?.minigame;
+    if (currentGame?.type !== "poker" || !currentGame.cardsRevealed || currentGame.resolved) return;
+    if (currentGame.memoryDeadline > Date.now()) {
+      renderGame();
+      schedulePokerMemoryPhase();
+      return;
+    }
+    currentGame.cardsRevealed = false;
+    currentGame.communityRevealed = true;
+    saveHostState();
+    broadcastState();
+    renderGame();
+  }, Math.min(1000, Math.max(0, game.memoryDeadline - Date.now())));
+}
+
+function pokerCardLabel(card) {
+  const ranks = { 11: "J", 12: "Q", 13: "K", 14: "A" };
+  const suits = { H: "♥", D: "♦", C: "♣", S: "♠" };
+  return `${ranks[card.rank] || card.rank}${suits[card.suit]}`;
 }
 
 function createCubeStructure() {
@@ -967,7 +1013,31 @@ function renderMinigame() {
   } else if (game.type === "tower") {
     elements.gamePhaseLabel.textContent = "Minispiel 3";
     elements.gameTitle.textContent = "Rechenturm";
-    elements.choiceDescription.textContent = `Zielzahl: ${game.target}. Nennt eure benötigte Zugzahl.`;
+    elements.choiceDescription.textContent = `Zielzahl: ${game.target}. Vier Türme stehen für euren Umbau bereit. Nennt eure benötigte Zugzahl.`;
+    const board = document.createElement("div");
+    board.className = "tower-board";
+    for (const [index, tower] of (game.towers || [[], [], [], []]).entries()) {
+      const area = document.createElement("section");
+      area.className = "tower-area";
+      const heading = document.createElement("h3");
+      heading.textContent = `Turm ${index + 1}`;
+      const stack = document.createElement("div");
+      stack.className = "tower-stack";
+      for (const block of [...tower].reverse()) {
+        const tile = document.createElement("span");
+        tile.className = "tower-block";
+        tile.textContent = block;
+        stack.append(tile);
+      }
+      if (!tower.length) {
+        const empty = document.createElement("span");
+        empty.className = "tower-empty";
+        empty.textContent = "leer";
+        stack.append(empty);
+      }
+      area.append(heading, stack);
+      board.append(area);
+    }
     const form = document.createElement("div");
     form.className = "join-row";
     const input = document.createElement("input");
@@ -979,20 +1049,26 @@ function renderMinigame() {
     submit.textContent = "Gebot senden";
     submit.onclick = () => submitMinigameAnswer(input.value);
     form.append(input, submit);
-    elements.choiceOptions.append(form);
+    elements.choiceOptions.append(board, form);
     elements.submissionCount.textContent = `${Object.keys(game.bids).length} Gebote`;
   } else if (game.type === "poker") {
     elements.gamePhaseLabel.textContent = "Minispiel 4";
     elements.gameTitle.textContent = "Memory Poker";
-    elements.choiceDescription.textContent = "Wählt zwei Kartenpositionen aus dem 4 × 4-Raster.";
+    elements.choiceDescription.textContent = game.cardsRevealed
+      ? "Merkt euch die aufgedeckten Karten. Sie werden nach 30 Sekunden umgedreht."
+      : "Wählt zwei Kartenpositionen aus dem verdeckten 4 × 4-Raster.";
     const grid = document.createElement("div");
     grid.className = "poker-grid";
     const selections = new Set(game.selections?.[getToken()] || []);
     for (let index = 0; index < 16; index++) {
       const card = document.createElement("button");
       card.type = "button";
-      card.textContent = selections.has(index) ? "♥" : "?";
-      card.className = selections.has(index) ? "poker-card selected" : "poker-card";
+      const faceUp = game.cardsRevealed;
+      card.textContent = faceUp ? pokerCardLabel(game.cards[index]) : selections.has(index) ? "✓" : "?";
+      card.className = `poker-card${selections.has(index) && !faceUp ? " selected" : ""}${faceUp ? " face-up" : ""}`;
+      card.dataset.suit = faceUp ? game.cards[index]?.suit || "" : "";
+      card.disabled = faceUp || game.resolved;
+      card.setAttribute("aria-label", faceUp ? pokerCardLabel(game.cards[index]) : `Karte ${index + 1}`);
       card.onclick = () => {
         if (selections.has(index)) selections.delete(index);
         else if (selections.size < 2) selections.add(index);
@@ -1001,7 +1077,28 @@ function renderMinigame() {
       grid.append(card);
     }
     elements.choiceOptions.append(grid);
-    elements.submissionCount.textContent = `${Object.keys(game.selections).length} Auswahlen`;
+    if (game.communityRevealed) {
+      const community = document.createElement("div");
+      community.className = "poker-community";
+      const heading = document.createElement("h3");
+      heading.textContent = "Gemeinschaftskarten";
+      const cards = document.createElement("div");
+      cards.className = "poker-community-cards";
+      for (const item of game.community) {
+        const face = document.createElement("span");
+        face.className = "poker-community-card";
+        face.dataset.suit = item.suit;
+        face.textContent = pokerCardLabel(item);
+        cards.append(face);
+      }
+      community.append(heading, cards);
+      elements.choiceOptions.append(community);
+    }
+    if (game.cardsRevealed) {
+      elements.submissionCount.textContent = `Merkzeit: ${formatRemaining(game.memoryDeadline)}`;
+    } else {
+      elements.submissionCount.textContent = `${Object.keys(game.selections).length} Auswahlen`;
+    }
   }
 
   if (game.resolved) {
@@ -1114,6 +1211,7 @@ function submitPokerPositions(positions) {
 function resolveMinigame() {
   const game = lobbyState?.minigame;
   if (!game) return;
+  if (game.type === "poker") clearTimeout(pokerMemoryTimer);
 
   lobbyState.scores ||= {};
   lobbyState.eventLog ||= [];
@@ -1353,6 +1451,9 @@ function createRoom(codeOverride = null) {
       ) {
         scheduleNextRectangleRound();
       }
+      if (lobbyState.phase === "MINIGAME_POKER" && lobbyState.minigame?.cardsRevealed) {
+        schedulePokerMemoryPhase();
+      }
       setStatus(elements.lobbyStatus, "Der Raum ist bereit.");
     });
     peer.on("connection", connection => addHostConnection(connection));
@@ -1473,6 +1574,7 @@ function handleClientMessage(data) {
 }
 
 function leaveRoom() {
+  clearTimeout(pokerMemoryTimer);
   if (hostConnection) hostConnection.close();
   if (peer) peer.destroy();
   localStorage.removeItem(`${STORAGE_PREFIX}host-room`);

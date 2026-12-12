@@ -48,13 +48,14 @@ Nachdem alle 10 Entscheidungen und 4 Minispiele durchgespielt sind, entscheidet 
 
 ### 3. Rechenturm (Tower of Equations)
 * **Ziel:** Aus vorgegebenen Zahlen- und Rechenzeichen-Blöcken (`+`, `-`, `×`, `÷`) von oben nach unten einen Turm in vorgegebener Höhe stapeln, dessen Gleichung exakt die Zielzahl ergibt.
+* **Aufbau:** Es gibt vier Türme nebeneinander. Zu Beginn liegen alle gemischten Blöcke als ein Turm auf Platz 1; die drei übrigen Türme sind die Bauplätze.
 * **Ablauf:** Nach Verkündung der Zielzahl überlegen alle, wie viele Züge (1 Zug = 1 Block vom Vorrat nehmen und auf den Turm setzen) sie brauchen.
 * **Bietphase:** Ein Spieler ruft seine benötigte Zugzahl aus. Andere können ihn unterbieten, indem sie eine niedrigere Zugzahl ansagen.
 * **Ausführung & Wertung:** Der Spieler mit dem niedrigsten Gebot baut den Turm unter Zeitdruck. Schafft er es korrekt in exakt der angesagten Zugzahl, erhält er **+1 Punkt**. Scheitert er (falsches Ergebnis, falsche Zugzahl oder Zeit abgelaufen), verliert er **-1 Punkt**. Wer 4 Punkte erreicht, hat gewonnen und beendet das Minispiel.
 
 ### 4. Memory Poker (Gedächtnis-Poker)
 * **Ziel:** Aus einem gemischten 52-Karten-Pokerblatt (2 bis Ass in vier Farben) gemeinsam mit drei offenen Karten das beste 5-Karten-Pokerblatt bilden.
-* **Ablauf:** 16 zufällige Karten werden als 4×4-Raster kurz für alle aufgedeckt (Merkphase) und nach Ablauf der Zeit verdeckt. Danach werden drei weitere, zufällige Karten aus den verbleibenden Karten offen als Gemeinschaftskarten in die Mitte gelegt. Beide Spieler wählen geheim je 2 Positionen aus dem verdeckten Raster. Zwei gewählte Karten plus die drei Gemeinschaftskarten ergeben die Hand. Bei Gewinn rückt der Spieler einen Platz weiter nach oben und tauscht mit dem darauffolgenden Spieler. Das wird so lange gespielt, bis die Letztplatzierten verloren haben.
+* **Ablauf:** 16 zufällige Karten werden als 4×4-Raster zuerst 30 Sekunden lang für alle aufgedeckt (Merkphase) und danach verdeckt. Anschließend werden drei weitere, zufällige Karten aus den verbleibenden Karten offen als Gemeinschaftskarten in die Mitte gelegt. Beide Spieler wählen geheim je 2 Positionen aus dem verdeckten Raster. Zwei gewählte Karten plus die drei Gemeinschaftskarten ergeben die Hand. Bei Gewinn rückt der Spieler einen Platz weiter nach oben und tauscht mit dem darauffolgenden Spieler. Das wird so lange gespielt, bis die Letztplatzierten verloren haben.
 * **Zuschauersetzen:** Alle anderen aktiven Spieler können vor der Aufdeckung der gewählten Karten ganze Punkte auf einen der beiden Duellanten setzen oder sich enthalten. Ein Einsatz darf den eigenen aktuellen Punktestand nicht überschreiten. Bei einem richtigen Tipp erhält der Spieler den Einsatz zurück und zusätzlich den gleichen Betrag als Gewinn; bei einem falschen Tipp geht der Einsatz verloren. Bei Enthaltung gibt es keine Änderung und bei einem Unentschieden werden alle Einsätze zurückgegeben.
 * **Wertung:** Das höhere 5-Karten-Pokerblatt (z. B. Drilling, Straße, Flush, Full House) gewinnt das Duell. Bei 52 Karten gilt die niedrigste Straße Ass–2–3–4–5.
 
