@@ -5,6 +5,7 @@ const STORAGE_PREFIX = "either-or:";
 const TOWER_BLOCKS = ["3", "-2", "+5", "-7", "+7", "×3", "×5", "+3", "5", "+2", "-5", "2", "-3", "7", "×2", "×7"];
 const TOWER_BUILD_DURATION = 30_000;
 const POKER_MEMORY_DURATION = 30_000;
+const POKER_SELECTION_DURATION = 20_000;
 const peerConfig = {
   debug: 1
 };
@@ -131,6 +132,9 @@ let rectangleRoundTimer = null;
 let towerBuildTimer = null;
 let cubeUnlockTimer = null;
 let pokerMemoryTimer = null;
+let pokerSelectionTimer = null;
+let pokerDraftPositions = [];
+let pokerDraftDuelKey = null;
 
 function createToken() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -206,7 +210,7 @@ function loadHostState(code) {
   }
 }
 
-function getPublicState() {
+function getPublicState(playerId = null) {
   const game = lobbyState.minigame;
   let publicMinigame = null;
   if (game) {
@@ -215,6 +219,29 @@ function getPublicState() {
       const publicPuzzle = { ...game.puzzle };
       delete publicPuzzle.answer;
       publicMinigame.puzzle = publicPuzzle;
+    }
+    if (game.type === "poker") {
+      const revealHands = game.phase === "result" || game.resolved;
+      publicMinigame.cards = game.cardsRevealed || revealHands
+        ? game.cards
+        : Array(16).fill(null);
+      publicMinigame.community = game.communityRevealed || revealHands
+        ? game.community
+        : [];
+      publicMinigame.selections = revealHands
+        ? game.selections
+        : playerId && game.selections?.[playerId]
+          ? { [playerId]: game.selections[playerId] }
+          : {};
+      publicMinigame.bets = revealHands
+        ? game.bets
+        : playerId && game.bets?.[playerId]
+          ? { [playerId]: game.bets[playerId] }
+          : {};
+      publicMinigame.selectionCount = Object.keys(game.selections || {}).length;
+      publicMinigame.betCount = Object.keys(game.bets || {}).filter(id =>
+        lobbyState.players.some(player => player.id === id && player.connected)
+      ).length;
     }
   }
   return {
@@ -251,12 +278,11 @@ function send(connection, message) {
 
 function broadcastState() {
   if (!lobbyState) return;
-  const state = getPublicState();
   for (const [playerId, connection] of hostConnections) {
     const player = lobbyState.players.find(item => item.id === playerId);
     send(connection, {
       type: "STATE_SYNC",
-      state,
+      state: getPublicState(playerId),
       privateChoice: lobbyState.phase?.startsWith("CHOICE_") ? player?.choice || null : null
     });
   }
@@ -284,6 +310,9 @@ function markDisconnected(playerId) {
   if (!player) return;
   player.connected = false;
   hostConnections.delete(player.id);
+  if (lobbyState.minigame?.type === "poker" && lobbyState.minigame.phase === "betting") {
+    maybeResolvePokerDuel(lobbyState.minigame);
+  }
   saveHostState();
   broadcastState();
   renderLobby();
@@ -513,6 +542,7 @@ function resolveDecision() {
 function startMinigame(type) {
   if (!lobbyState) return;
   clearTimeout(pokerMemoryTimer);
+  clearTimeout(pokerSelectionTimer);
   clearTimeout(towerBuildTimer);
   lobbyState.phase = `MINIGAME_${type.toUpperCase()}`;
   lobbyState.minigame = {
@@ -546,12 +576,15 @@ function startMinigame(type) {
     lobbyState.cubeCount = cells.length;
   }
   if (type === "poker") {
-    const deck = createPokerDeck();
-    lobbyState.minigame.cards = deck.slice(0, 16);
-    lobbyState.minigame.community = deck.slice(16, 19);
-    lobbyState.minigame.cardsRevealed = true;
-    lobbyState.minigame.communityRevealed = false;
-    lobbyState.minigame.memoryDeadline = Date.now() + POKER_MEMORY_DURATION;
+    lobbyState.minigame.pokerOrder = [...lobbyState.players]
+      .filter(player => player.connected)
+      .sort((a, b) =>
+        (lobbyState.scores?.[b.id] || 0) - (lobbyState.scores?.[a.id] || 0)
+        || a.name.localeCompare(b.name, "de")
+      )
+      .map(player => player.id);
+    lobbyState.minigame.eliminatedIds = [];
+    startNextPokerDuel(lobbyState.minigame);
   }
 
   lobbyState.eventLog ||= [];
@@ -569,7 +602,7 @@ function createPokerDeck() {
   for (const suit of suits) {
     for (const rank of ranks) deck.push({ suit, rank });
   }
-  return deck.sort(() => Math.random() - 0.5);
+  return deck;
 }
 
 function shuffle(items) {
@@ -718,18 +751,17 @@ function scheduleTowerBuildTimeout() {
 
 function schedulePokerMemoryPhase() {
   const game = lobbyState?.minigame;
-  if (!isHost || game?.type !== "poker" || !game.cardsRevealed || game.resolved) return;
+  if (!isHost || lobbyState?.phase !== "MINIGAME_POKER" || game?.type !== "poker" || game.phase !== "memory" || game.resolved) return;
   clearTimeout(pokerMemoryTimer);
   pokerMemoryTimer = setTimeout(() => {
     const currentGame = lobbyState?.minigame;
-    if (currentGame?.type !== "poker" || !currentGame.cardsRevealed || currentGame.resolved) return;
+    if (lobbyState?.phase !== "MINIGAME_POKER" || currentGame?.type !== "poker" || currentGame.phase !== "memory" || currentGame.resolved) return;
     if (currentGame.memoryDeadline > Date.now()) {
       renderGame();
       schedulePokerMemoryPhase();
       return;
     }
-    currentGame.cardsRevealed = false;
-    currentGame.communityRevealed = true;
+    startPokerSelectionPhase(currentGame);
     saveHostState();
     broadcastState();
     renderGame();
@@ -740,6 +772,293 @@ function pokerCardLabel(card) {
   const ranks = { 11: "J", 12: "Q", 13: "K", 14: "A" };
   const suits = { H: "♥", D: "♦", C: "♣", S: "♠" };
   return `${ranks[card.rank] || card.rank}${suits[card.suit]}`;
+}
+
+function pokerSelectionDuration() {
+  return POKER_SELECTION_DURATION + (lobbyState.memoryPokerExtraTime ? 20_000 : 0);
+}
+
+function pokerHand(cards) {
+  const ranks = cards.map(card => card.rank).sort((a, b) => b - a);
+  const counts = new Map();
+  for (const rank of ranks) counts.set(rank, (counts.get(rank) || 0) + 1);
+  const groups = [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0]);
+  const flush = cards.every(card => card.suit === cards[0].suit);
+  const uniqueRanks = [...new Set(ranks)];
+  const straightHigh = uniqueRanks.length === 5
+    ? uniqueRanks[0] - uniqueRanks[4] === 4
+      ? uniqueRanks[0]
+      : uniqueRanks.join(",") === "14,5,4,3,2" ? 5 : 0
+    : 0;
+
+  if (flush && straightHigh === 14) return [9, 14];
+  if (flush && straightHigh) return [8, straightHigh];
+  if (groups[0][1] === 4) return [7, groups[0][0], groups[1][0]];
+  if (groups[0][1] === 3 && groups[1][1] === 2) return [6, groups[0][0], groups[1][0]];
+  if (flush) return [5, ...ranks];
+  if (straightHigh) return [4, straightHigh];
+  if (groups[0][1] === 3) {
+    return [3, groups[0][0], ...groups.slice(1).map(([rank]) => rank).sort((a, b) => b - a)];
+  }
+  if (groups[0][1] === 2 && groups[1][1] === 2) {
+    return [2, Math.max(groups[0][0], groups[1][0]), Math.min(groups[0][0], groups[1][0]), groups[2][0]];
+  }
+  if (groups[0][1] === 2) {
+    return [1, groups[0][0], ...groups.slice(1).map(([rank]) => rank).sort((a, b) => b - a)];
+  }
+  return [0, ...ranks];
+}
+
+function comparePokerHands(first, second) {
+  const firstRank = pokerHand(first);
+  const secondRank = pokerHand(second);
+  for (let index = 0; index < Math.max(firstRank.length, secondRank.length); index++) {
+    const difference = (firstRank[index] || 0) - (secondRank[index] || 0);
+    if (difference) return Math.sign(difference);
+  }
+  return 0;
+}
+
+function pokerHandName(cards) {
+  const names = [
+    "Höchste Karte", "Ein Paar", "Zwei Paare", "Drilling", "Straße",
+    "Flush", "Full House", "Vierling", "Straight Flush", "Royal Flush"
+  ];
+  return names[pokerHand(cards)[0]];
+}
+
+function startPokerMemoryRound(game) {
+  clearTimeout(pokerMemoryTimer);
+  clearTimeout(pokerSelectionTimer);
+  const deck = shuffle(createPokerDeck());
+  game.roundNumber = (game.roundNumber || 0) + 1;
+  game.cards = deck.slice(0, 16);
+  game.community = deck.slice(16, 19);
+  game.cardsRevealed = true;
+  game.communityRevealed = false;
+  game.selections = {};
+  game.bets = {};
+  game.phase = "memory";
+  game.memoryDeadline = Date.now() + POKER_MEMORY_DURATION;
+  game.selectionDeadline = null;
+  game.lastRoundResult = null;
+  schedulePokerMemoryPhase();
+}
+
+function startNextPokerDuel(game) {
+  game.pokerOrder ||= lobbyState.players
+    .filter(player => player.connected)
+    .sort((a, b) => (lobbyState.scores?.[b.id] || 0) - (lobbyState.scores?.[a.id] || 0))
+    .map(player => player.id);
+  game.eliminatedIds ||= [];
+  game.currentClimberId = game.currentClimberId || null;
+
+  if (game.pokerOrder.length < 2) {
+    game.phase = "result";
+    game.resolved = true;
+    game.winnerId = game.pokerOrder[0] || null;
+    return;
+  }
+
+  let challengerIndex = game.currentClimberId
+    ? game.pokerOrder.indexOf(game.currentClimberId)
+    : -1;
+  if (challengerIndex < 1) challengerIndex = game.pokerOrder.length - 1;
+  const challengerId = game.pokerOrder[challengerIndex];
+  const opponentId = lobbyState.eliminationMode === "nomination" ? null : game.pokerOrder[challengerIndex - 1];
+  game.duel = {
+    challengerId,
+    opponentId,
+    isFinal: game.pokerOrder.length === 2
+  };
+  game.cards = [];
+  game.community = [];
+  game.cardsRevealed = false;
+  game.communityRevealed = false;
+  game.selections = {};
+  game.bets = {};
+  if (opponentId) startPokerMemoryRound(game);
+  else game.phase = "nomination";
+}
+
+function startPokerSelectionPhase(game) {
+  game.cardsRevealed = false;
+  game.communityRevealed = true;
+  game.phase = "selection";
+  game.selectionDeadline = Date.now() + pokerSelectionDuration();
+  game.selections = {};
+  schedulePokerSelectionPhase();
+}
+
+function processPokerNomination(player, opponentId) {
+  const game = lobbyState.minigame;
+  if (!player.connected || game?.type !== "poker" || game.phase !== "nomination" || game.duel?.challengerId !== player.id) return false;
+  const challengerIndex = game.pokerOrder.indexOf(player.id);
+  const opponentIndex = game.pokerOrder.indexOf(opponentId);
+  const opponent = lobbyState.players.find(item => item.id === opponentId);
+  if (!opponent?.connected || opponentIndex < 0 || opponentIndex >= challengerIndex) return false;
+  game.duel.opponentId = opponentId;
+  startPokerMemoryRound(game);
+  return true;
+}
+
+function processPokerSelection(player, positions) {
+  const game = lobbyState.minigame;
+  if (
+    game?.type !== "poker" ||
+    game.phase !== "selection" ||
+    !player.connected ||
+    ![game.duel?.challengerId, game.duel?.opponentId].includes(player.id) ||
+    Date.now() >= game.selectionDeadline ||
+    !Array.isArray(positions) ||
+    positions.length !== 2 ||
+    positions.some(position => !Number.isInteger(position) || position < 0 || position >= 16) ||
+    positions[0] === positions[1] ||
+    positions.some(position =>
+      game.selections[game.duel.challengerId === player.id ? game.duel.opponentId : game.duel.challengerId]
+        ?.includes(position)
+    ) ||
+    game.selections[player.id]
+  ) return false;
+
+  game.selections[player.id] = positions;
+  if ([game.duel.challengerId, game.duel.opponentId].every(id => game.selections[id]?.length === 2)) {
+    game.phase = "betting";
+    game.selectionDeadline = null;
+    clearTimeout(pokerSelectionTimer);
+    if (!getPokerSpectators(game).length) resolvePokerDuel(game);
+  }
+  return true;
+}
+
+function fillMissingPokerSelections(game) {
+  const usedPositions = new Set(Object.values(game.selections).flat());
+  for (const playerId of [game.duel.challengerId, game.duel.opponentId]) {
+    if (!game.selections[playerId]) {
+      const available = Array.from({ length: 16 }, (_, index) => index)
+        .filter(index => !usedPositions.has(index));
+      game.selections[playerId] = shuffle(available).slice(0, 2);
+      game.selections[playerId].forEach(index => usedPositions.add(index));
+    }
+  }
+}
+
+function getPokerSpectators(game) {
+  return lobbyState.players.filter(player =>
+    player.connected &&
+    player.id !== game.duel?.challengerId &&
+    player.id !== game.duel?.opponentId
+  );
+}
+
+function processPokerBet(player, targetId, amount) {
+  const game = lobbyState.minigame;
+  const score = lobbyState.scores?.[player.id] || 0;
+  if (
+    game?.type !== "poker" ||
+    game.phase !== "betting" ||
+    !getPokerSpectators(game).some(spectator => spectator.id === player.id) ||
+    game.bets[player.id] ||
+    ![game.duel.challengerId, game.duel.opponentId].includes(targetId) ||
+    !Number.isInteger(amount) ||
+    amount < 1 ||
+    amount > score
+  ) return false;
+  game.bets[player.id] = { targetId, amount, abstained: false };
+  lobbyState.scores[player.id] = score - amount;
+  maybeResolvePokerDuel(game);
+  return true;
+}
+
+function processPokerAbstain(player) {
+  const game = lobbyState.minigame;
+  if (
+    game?.type !== "poker" ||
+    game.phase !== "betting" ||
+    !getPokerSpectators(game).some(spectator => spectator.id === player.id) ||
+    game.bets[player.id]
+  ) return false;
+  game.bets[player.id] = { abstained: true };
+  maybeResolvePokerDuel(game);
+  return true;
+}
+
+function maybeResolvePokerDuel(game) {
+  const spectators = getPokerSpectators(game);
+  if (spectators.every(player => game.bets[player.id])) resolvePokerDuel(game);
+}
+
+function resolvePokerDuel(game) {
+  if (game.type !== "poker" || game.phase !== "betting") return;
+  const duel = game.duel;
+  const challengerHand = [
+    ...game.selections[duel.challengerId].map(index => game.cards[index]),
+    ...game.community
+  ];
+  const opponentHand = [
+    ...game.selections[duel.opponentId].map(index => game.cards[index]),
+    ...game.community
+  ];
+  const comparison = comparePokerHands(challengerHand, opponentHand);
+
+  if (comparison === 0) {
+    for (const [id, bet] of Object.entries(game.bets)) {
+      if (!bet.abstained) lobbyState.scores[id] = (lobbyState.scores[id] || 0) + bet.amount;
+    }
+    const tieMessage = "Unentschieden: Alle Einsätze werden zurückgegeben, neu gemischt.";
+    startPokerMemoryRound(game);
+    game.lastRoundResult = tieMessage;
+    return;
+  }
+
+  const winnerId = comparison > 0 ? duel.challengerId : duel.opponentId;
+  for (const [id, bet] of Object.entries(game.bets)) {
+    if (!bet.abstained && bet.targetId === winnerId) {
+      lobbyState.scores[id] = (lobbyState.scores[id] || 0) + bet.amount * 2;
+    }
+  }
+
+  const loserId = winnerId === duel.challengerId ? duel.opponentId : duel.challengerId;
+  const challengerIndex = game.pokerOrder.indexOf(duel.challengerId);
+  game.duelWinnerId = winnerId;
+  if (winnerId === duel.challengerId && challengerIndex > 0) {
+    [game.pokerOrder[challengerIndex - 1], game.pokerOrder[challengerIndex]] =
+      [game.pokerOrder[challengerIndex], game.pokerOrder[challengerIndex - 1]];
+    game.currentClimberId = challengerIndex - 1 > 0 ? duel.challengerId : null;
+  } else {
+    game.currentClimberId = null;
+    if (challengerIndex === game.pokerOrder.length - 1) {
+      game.pokerOrder.splice(challengerIndex, 1);
+      game.eliminatedIds.push(loserId);
+    }
+  }
+
+  const challenger = lobbyState.players.find(player => player.id === duel.challengerId);
+  const opponent = lobbyState.players.find(player => player.id === duel.opponentId);
+  game.lastRoundResult = `${challenger?.name || "Herausforderer"}: ${pokerHandName(challengerHand)} · ${opponent?.name || "Gegner"}: ${pokerHandName(opponentHand)}. ${lobbyState.players.find(player => player.id === winnerId)?.name || "Der Sieger"} gewinnt.`;
+  game.phase = "result";
+  if (duel.isFinal || game.pokerOrder.length < 2) {
+    game.resolved = true;
+    game.winnerId = game.pokerOrder[0] || winnerId;
+  }
+  lobbyState.eventLog.push({ at: Date.now(), text: game.lastRoundResult });
+}
+
+function schedulePokerSelectionPhase() {
+  const game = lobbyState?.minigame;
+  if (!isHost || lobbyState?.phase !== "MINIGAME_POKER" || game?.type !== "poker" || game.phase !== "selection") return;
+  clearTimeout(pokerSelectionTimer);
+  pokerSelectionTimer = setTimeout(() => {
+    const currentGame = lobbyState?.minigame;
+    if (lobbyState?.phase !== "MINIGAME_POKER" || currentGame?.type !== "poker" || currentGame.phase !== "selection") return;
+    fillMissingPokerSelections(currentGame);
+    currentGame.phase = "betting";
+    currentGame.selectionDeadline = null;
+    if (!getPokerSpectators(currentGame).length) resolvePokerDuel(currentGame);
+    saveHostState();
+    broadcastState();
+    renderGame();
+  }, Math.max(0, game.selectionDeadline - Date.now()));
 }
 
 function createCubeStructure() {
@@ -1016,6 +1335,33 @@ function handleHostMessage(connection, data) {
     return;
   }
 
+  if (data.type?.startsWith("POKER_")) {
+    if (lobbyState.phase !== "MINIGAME_POKER" || lobbyState.minigame?.resolved) return;
+    const player = lobbyState.players.find(item => item.id === connection.playerId);
+    if (!player) return;
+    const accepted = data.type === "POKER_SELECT"
+      ? processPokerSelection(player, data.positions)
+      : data.type === "POKER_BET"
+        ? processPokerBet(player, data.targetId, Number(data.amount))
+        : data.type === "POKER_ABSTAIN"
+          ? processPokerAbstain(player)
+          : data.type === "POKER_NOMINATE"
+            ? processPokerNomination(player, data.opponentId)
+            : false;
+    if (!accepted) {
+      send(connection, {
+        type: "MINIGAME_FEEDBACK",
+        message: "Diese Poker-Aktion ist ungültig oder gerade nicht möglich.",
+        status: "error"
+      });
+      return;
+    }
+    saveHostState();
+    broadcastState();
+    renderGame();
+    return;
+  }
+
   if (data.type === "BUZZ_RECTANGLES") {
     if (
       !["MINIGAME_RECTANGLES", "MINIGAME_RECTANGLE_BONUS"].includes(lobbyState.phase) ||
@@ -1062,14 +1408,6 @@ function handleHostMessage(connection, data) {
           : "Bitte gib eine gültige positive Zugzahl ab.";
         feedbackType = "error";
       }
-    }
-
-    if (game.type === "poker") {
-      if (!Array.isArray(data.positions)) return;
-      const positions = data.positions.map(Number).filter((value, index, array) =>
-        Number.isInteger(value) && value >= 0 && value < 16 && array.indexOf(value) === index
-      ).slice(0, 2);
-      if (positions.length === 2) game.selections[player.id] = positions;
     }
 
     saveHostState();
@@ -1133,7 +1471,7 @@ function handleHostMessage(connection, data) {
     send(connection, {
       type: "WELCOME",
       playerId: player.id,
-      state: getPublicState(),
+      state: getPublicState(player.id),
       privateChoice: lobbyState.phase?.startsWith("CHOICE_") ? player.choice || null : null
     });
   }
@@ -1441,29 +1779,92 @@ function renderMinigame() {
   } else if (game.type === "poker") {
     elements.gamePhaseLabel.textContent = "Minispiel 4";
     elements.gameTitle.textContent = "Memory Poker";
-    elements.choiceDescription.textContent = game.cardsRevealed
-      ? "Merkt euch die aufgedeckten Karten. Sie werden nach 30 Sekunden umgedreht."
-      : "Wählt zwei Kartenpositionen aus dem verdeckten 4 × 4-Raster.";
+    const challenger = lobbyState.players.find(player => player.id === game.duel?.challengerId);
+    const opponent = lobbyState.players.find(player => player.id === game.duel?.opponentId);
+    const playerId = currentPlayerId();
+    const isDuelist = [game.duel?.challengerId, game.duel?.opponentId].includes(playerId);
+    const ownSelection = game.selections?.[playerId] || [];
+    const ownBet = game.bets?.[playerId];
+    const duelKey = `${game.roundNumber}:${game.duel?.challengerId}:${game.duel?.opponentId}`;
+    if (pokerDraftDuelKey !== duelKey) {
+      pokerDraftDuelKey = duelKey;
+      pokerDraftPositions = [];
+    }
+    if (ownSelection.length === 2) pokerDraftPositions = ownSelection;
+    elements.choiceDescription.textContent = game.phase === "memory"
+      ? "Merkt euch die 16 Karten. Danach werden sie verdeckt."
+      : game.phase === "nomination"
+        ? `${challenger?.name || "Der Herausforderer"} nominiert einen höher platzierten Gegner.`
+        : game.phase === "selection"
+          ? "Die Duellanten wählen geheim je zwei Karten. Die Auswahl wird erst nach beiden Abgaben aufgedeckt."
+          : game.phase === "betting"
+            ? "Die Duellanten wählen nicht mehr. Die übrigen aktiven Spieler setzen oder enthalten sich."
+            : game.lastRoundResult || "Das Duell ist beendet.";
+    const orderPosition = id => game.pokerOrder?.indexOf(id) ?? -1;
+    const duelInfo = document.createElement("p");
+    duelInfo.className = "target-sum";
+    duelInfo.textContent = game.duel?.opponentId
+      ? `Runde ${game.roundNumber} · Rang ${orderPosition(game.duel.challengerId) + 1}: ${challenger?.name || "?"} gegen Rang ${orderPosition(game.duel.opponentId) + 1}: ${opponent?.name || "?"}`
+      : `Runde ${game.roundNumber} · ${challenger?.name || "?"} nominiert`;
+    elements.choiceOptions.append(duelInfo);
+
+    if (game.phase === "nomination" && playerId === game.duel?.challengerId) {
+      const nomination = document.createElement("div");
+      nomination.className = "tower-bid-form";
+      const select = document.createElement("select");
+      select.id = "poker-nomination";
+      for (const id of game.pokerOrder.slice(0, orderPosition(playerId)).filter(candidateId =>
+        lobbyState.players.some(player => player.id === candidateId && player.connected)
+      )) {
+        const candidate = lobbyState.players.find(player => player.id === id);
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = `${candidate?.name || "Spieler"} · Rang ${orderPosition(id) + 1}`;
+        select.append(option);
+      }
+      const nominate = document.createElement("button");
+      nominate.textContent = "Duellgegner nominieren";
+      nominate.disabled = !select.options.length;
+      nominate.onclick = () => submitPokerNomination(select.value);
+      nomination.append(select, nominate);
+      elements.choiceOptions.append(nomination);
+    }
+
     const grid = document.createElement("div");
     grid.className = "poker-grid";
-    const selections = new Set(game.selections?.[getToken()] || []);
+    const shownSelections = game.phase === "result" || game.resolved
+      ? Object.values(game.selections || {}).flat()
+      : pokerDraftPositions;
+    const selections = new Set(shownSelections);
+    const faceUp = game.cardsRevealed || game.phase === "result" || game.resolved;
+    const canSelect = game.phase === "selection" && isDuelist && !ownSelection.length;
     for (let index = 0; index < 16; index++) {
       const card = document.createElement("button");
       card.type = "button";
-      const faceUp = game.cardsRevealed;
-      card.textContent = faceUp ? pokerCardLabel(game.cards[index]) : selections.has(index) ? "✓" : "?";
+      const cardData = game.cards?.[index];
+      card.textContent = faceUp && cardData ? pokerCardLabel(cardData) : selections.has(index) ? "✓" : "?";
       card.className = `poker-card${selections.has(index) && !faceUp ? " selected" : ""}${faceUp ? " face-up" : ""}`;
-      card.dataset.suit = faceUp ? game.cards[index]?.suit || "" : "";
-      card.disabled = faceUp || game.resolved;
-      card.setAttribute("aria-label", faceUp ? pokerCardLabel(game.cards[index]) : `Karte ${index + 1}`);
+      card.dataset.suit = faceUp ? cardData?.suit || "" : "";
+      card.disabled = !canSelect;
+      card.setAttribute("aria-label", faceUp && cardData ? pokerCardLabel(cardData) : `Karte ${index + 1}`);
       card.onclick = () => {
-        if (selections.has(index)) selections.delete(index);
-        else if (selections.size < 2) selections.add(index);
-        submitPokerPositions([...selections]);
+        const draft = new Set(pokerDraftPositions);
+        if (draft.has(index)) draft.delete(index);
+        else if (draft.size < 2) draft.add(index);
+        pokerDraftPositions = [...draft];
+        renderMinigame();
       };
       grid.append(card);
     }
     elements.choiceOptions.append(grid);
+    if (canSelect) {
+      const confirm = document.createElement("button");
+      confirm.className = "primary";
+      confirm.textContent = `Zwei Karten bestätigen (${pokerDraftPositions.length}/2)`;
+      confirm.disabled = pokerDraftPositions.length !== 2;
+      confirm.onclick = () => submitPokerPositions(pokerDraftPositions);
+      elements.choiceOptions.append(confirm);
+    }
     if (game.communityRevealed) {
       const community = document.createElement("div");
       community.className = "poker-community";
@@ -1481,11 +1882,56 @@ function renderMinigame() {
       community.append(heading, cards);
       elements.choiceOptions.append(community);
     }
-    if (game.cardsRevealed) {
+    if (game.phase === "memory") {
       elements.submissionCount.textContent = `Merkzeit: ${formatRemaining(game.memoryDeadline)}`;
+    } else if (game.phase === "selection") {
+      elements.submissionCount.textContent = `${game.selectionCount ?? Object.keys(game.selections).length} / 2 Duellanten haben gewählt`;
+    } else if (game.phase === "betting") {
+      const eligibleCount = getPokerSpectators(game).length;
+      elements.submissionCount.textContent = `${game.betCount ?? Object.keys(game.bets).length} / ${eligibleCount} Einsätze oder Enthaltungen`;
+      if (!isDuelist && !ownBet) {
+        const form = document.createElement("div");
+        form.className = "tower-bid-form";
+        const target = document.createElement("select");
+        target.id = "poker-bet-target";
+        for (const id of [game.duel.challengerId, game.duel.opponentId]) {
+          const option = document.createElement("option");
+          option.value = id;
+          option.textContent = lobbyState.players.find(player => player.id === id)?.name || "Spieler";
+          target.append(option);
+        }
+        const amount = document.createElement("input");
+        amount.type = "number";
+        amount.min = "1";
+        amount.max = String(lobbyState.scores?.[playerId] || 0);
+        amount.step = "1";
+        amount.placeholder = `Einsatz (max. ${amount.max})`;
+        const bet = document.createElement("button");
+        bet.textContent = "Einsatz setzen";
+        bet.disabled = Number(amount.max) < 1;
+        bet.onclick = () => submitPokerBet(target.value, amount.value);
+        const abstain = document.createElement("button");
+        abstain.className = "secondary";
+        abstain.textContent = "Enthalten";
+        abstain.onclick = submitPokerAbstain;
+        form.append(target, amount, bet, abstain);
+        elements.choiceOptions.append(form);
+      } else if (ownBet) {
+        const waiting = document.createElement("p");
+        waiting.className = "target-sum";
+        waiting.textContent = ownBet.abstained
+          ? "Du hast dich enthalten."
+          : "Dein Einsatz ist abgegeben und bleibt bis zur Auflösung geheim.";
+        elements.choiceOptions.append(waiting);
+      }
+    } else if (game.phase === "result" || game.resolved) {
+      elements.submissionCount.textContent = game.winnerId
+        ? `Sieger: ${lobbyState.players.find(player => player.id === game.winnerId)?.name || "?"}`
+        : `Rangliste: ${game.pokerOrder.map(id => lobbyState.players.find(player => player.id === id)?.name || "Spieler").join(" → ")}`;
     } else {
-      elements.submissionCount.textContent = `${Object.keys(game.selections).length} Auswahlen`;
+      elements.submissionCount.textContent = "Warte auf Duellgegner";
     }
+    setStatus(elements.gameStatus, game.lastRoundResult || "");
   }
 
   if (game.resolved) {
@@ -1494,16 +1940,26 @@ function renderMinigame() {
 
   elements.resolveChoice.textContent = game.resolved
     ? nextFlowLabel()
-    : game.type === "tower"
+    : game.type === "poker"
+      ? ({
+          selection: "Auswahl beenden",
+          betting: "Einsätze auflösen",
+          result: "Nächste Duellrunde"
+        }[game.phase] || (game.phase === "nomination" ? "Warten auf Nominierung" : "Merkphase läuft"))
+      : game.type === "tower"
       ? game.phase === "bidding" ? "Gebote auflösen" : "Bauphase läuft"
       : "Minispiel auflösen";
-  elements.resolveChoice.disabled = game.type === "tower"
+  elements.resolveChoice.disabled = game.type === "poker"
+    ? !game.resolved && !["selection", "betting", "result"].includes(game.phase)
+    : game.type === "tower"
     ? !game.resolved && game.phase !== "bidding"
     : game.type === "rectangleBonus" && !game.resolved && !game.roundWinnerId;
   const activeDeadline = game.type === "tower" && game.phase === "building"
     ? game.buildDeadline
-    : game.type === "poker" && game.cardsRevealed
+    : game.type === "poker" && game.phase === "memory"
       ? game.memoryDeadline
+      : game.type === "poker" && game.phase === "selection"
+        ? game.selectionDeadline
       : null;
   if (activeDeadline) {
     timerHandle = setInterval(() => {
@@ -1604,17 +2060,59 @@ function submitRectangleBuzz() {
 }
 
 function submitPokerPositions(positions) {
-  if (!lobbyState?.minigame) return;
+  const game = lobbyState?.minigame;
+  if (game?.type !== "poker" || game.phase !== "selection") return;
+  const playerId = currentPlayerId();
+  const player = lobbyState.players.find(item => item.id === playerId);
+  if (!player || game.selections[playerId]) return;
   if (isHost) {
-    const hostPlayer = lobbyState.players.find(player => player.host);
-    if (!hostPlayer) return;
-    lobbyState.minigame.selections[hostPlayer.id] = positions;
+    if (!processPokerSelection(player, positions)) return;
+    saveHostState();
+    broadcastState();
+    renderGame();
   } else if (hostConnection) {
-    send(hostConnection, { type: "SUBMIT_MINIGAME", positions });
+    send(hostConnection, { type: "POKER_SELECT", positions });
   }
-  saveHostState();
-  broadcastState();
-  renderMinigame();
+}
+
+function submitPokerNomination(opponentId) {
+  const game = lobbyState?.minigame;
+  const player = lobbyState?.players.find(item => item.id === currentPlayerId());
+  if (game?.type !== "poker" || !player || game.phase !== "nomination") return;
+  if (isHost) {
+    if (!processPokerNomination(player, opponentId)) return;
+    saveHostState();
+    broadcastState();
+    renderGame();
+  } else if (hostConnection) {
+    send(hostConnection, { type: "POKER_NOMINATE", opponentId });
+  }
+}
+
+function submitPokerBet(targetId, amount) {
+  const player = lobbyState?.players.find(item => item.id === currentPlayerId());
+  if (!player || lobbyState.minigame?.type !== "poker") return;
+  if (isHost) {
+    if (!processPokerBet(player, targetId, Number(amount))) return;
+    saveHostState();
+    broadcastState();
+    renderGame();
+  } else if (hostConnection) {
+    send(hostConnection, { type: "POKER_BET", targetId, amount: Number(amount) });
+  }
+}
+
+function submitPokerAbstain() {
+  const player = lobbyState?.players.find(item => item.id === currentPlayerId());
+  if (!player || lobbyState.minigame?.type !== "poker") return;
+  if (isHost) {
+    if (!processPokerAbstain(player)) return;
+    saveHostState();
+    broadcastState();
+    renderGame();
+  } else if (hostConnection) {
+    send(hostConnection, { type: "POKER_ABSTAIN" });
+  }
 }
 
 function submitTowerMove(from, to, count, reverse) {
@@ -1649,7 +2147,30 @@ function submitTowerFinish() {
 function resolveMinigame() {
   const game = lobbyState?.minigame;
   if (!game) return;
-  if (game.type === "poker") clearTimeout(pokerMemoryTimer);
+
+  if (game.type === "poker") {
+    if (game.resolved) return;
+    if (game.phase === "result") {
+      startNextPokerDuel(game);
+    } else if (game.phase === "selection") {
+      fillMissingPokerSelections(game);
+      game.phase = "betting";
+      game.selectionDeadline = null;
+      clearTimeout(pokerSelectionTimer);
+      if (!getPokerSpectators(game).length) resolvePokerDuel(game);
+    } else if (game.phase === "betting") {
+      for (const player of getPokerSpectators(game)) {
+        if (!game.bets[player.id]) game.bets[player.id] = { abstained: true };
+      }
+      resolvePokerDuel(game);
+    } else {
+      return;
+    }
+    saveHostState();
+    broadcastState();
+    renderGame();
+    return;
+  }
 
   if (game.type === "tower") {
     if (game.phase !== "bidding") return;
@@ -1898,6 +2419,23 @@ function createRoom(codeOverride = null) {
         lobbyState.minigame.roundNumber ||= 1;
         lobbyState.minigame.phase ||= lobbyState.minigame.resolved ? "finished" : "bidding";
       }
+      if (lobbyState.minigame?.type === "poker") {
+        const game = lobbyState.minigame;
+        game.selections ||= {};
+        game.bets ||= {};
+        game.eliminatedIds ||= [];
+        game.phase ||= game.resolved ? "result" : game.cardsRevealed ? "memory" : "selection";
+        if (!game.pokerOrder || !game.duel) {
+          game.pokerOrder = [...lobbyState.players]
+            .filter(player => player.connected)
+            .sort((a, b) =>
+              (lobbyState.scores?.[b.id] || 0) - (lobbyState.scores?.[a.id] || 0)
+              || a.name.localeCompare(b.name, "de")
+            )
+            .map(player => player.id);
+          startNextPokerDuel(game);
+        }
+      }
 
       elements.connectionStatus.textContent = "Verbunden";
       if (lobbyState.phase?.startsWith("CHOICE_")) {
@@ -1932,8 +2470,11 @@ function createRoom(codeOverride = null) {
       if (lobbyState.phase === "MINIGAME_TOWER" && lobbyState.minigame?.phase === "building") {
         scheduleTowerBuildTimeout();
       }
-      if (lobbyState.phase === "MINIGAME_POKER" && lobbyState.minigame?.cardsRevealed) {
+      if (lobbyState.phase === "MINIGAME_POKER" && lobbyState.minigame?.phase === "memory") {
         schedulePokerMemoryPhase();
+      }
+      if (lobbyState.phase === "MINIGAME_POKER" && lobbyState.minigame?.phase === "selection") {
+        schedulePokerSelectionPhase();
       }
       setStatus(elements.lobbyStatus, "Der Raum ist bereit.");
     });
@@ -2056,6 +2597,7 @@ function handleClientMessage(data) {
 
 function leaveRoom() {
   clearTimeout(pokerMemoryTimer);
+  clearTimeout(pokerSelectionTimer);
   clearTimeout(towerBuildTimer);
   if (hostConnection) hostConnection.close();
   if (peer) peer.destroy();
@@ -2136,6 +2678,8 @@ elements.resolveChoice.addEventListener("click", () => {
 
 elements.cancelChoice.addEventListener("click", () => {
   if (!isHost) return;
+  clearTimeout(pokerMemoryTimer);
+  clearTimeout(pokerSelectionTimer);
   lobbyState.phase = "LOBBY";
   lobbyState.decision = null;
   lobbyState.eventLog ||= [];
