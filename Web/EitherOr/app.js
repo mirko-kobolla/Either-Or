@@ -166,6 +166,8 @@ function saveHostState() {
       prizeTopFive: lobbyState.prizeTopFive,
       memoryPokerExtraTime: lobbyState.memoryPokerExtraTime,
       eliminationMode: lobbyState.eliminationMode,
+      minigame: lobbyState.minigame,
+      cubeCount: lobbyState.cubeCount,
       players: lobbyState.players.map(({ connectionId, connection, choice, ...player }) => ({
         ...player,
         choice
@@ -197,6 +199,8 @@ function getPublicState() {
     prizeTopFive: lobbyState.prizeTopFive,
     memoryPokerExtraTime: lobbyState.memoryPokerExtraTime,
     eliminationMode: lobbyState.eliminationMode,
+    minigame: lobbyState.minigame,
+    cubeCount: lobbyState.cubeCount,
     players: lobbyState.players.map(player => ({
       id: player.id,
       name: player.name,
@@ -394,8 +398,117 @@ function resolveDecision() {
   showGame();
 }
 
+function startMinigame(type) {
+  if (!lobbyState) return;
+  lobbyState.phase = `MINIGAME_${type.toUpperCase()}`;
+  lobbyState.minigame = {
+    type,
+    resolved: false,
+    answers: {},
+    ranks: [],
+    wrongUntil: {},
+    wins: {},
+    target: null,
+    bids: {},
+    builderId: null,
+    builderSeconds: 30,
+    cards: [],
+    community: [],
+    selections: {},
+    bets: {},
+    duel: null,
+    ladderIndex: 0
+  };
+
+  if (type === "rectangles") {
+    lobbyState.minigame.rows = 3 + Math.floor(Math.random() * 4);
+    lobbyState.minigame.columns = 3 + Math.floor(Math.random() * 4);
+  }
+  if (type === "tower") {
+    lobbyState.minigame.target = 10 + Math.floor(Math.random() * 90);
+  }
+  if (type === "cubes") {
+    lobbyState.cubeCount = 18 + Math.floor(Math.random() * 35);
+  }
+  if (type === "poker") {
+    lobbyState.minigame.cards = createPokerDeck().sort(() => Math.random() - 0.5).slice(0, 16);
+  }
+
+  lobbyState.eventLog ||= [];
+  lobbyState.eventLog.push({ at: Date.now(), text: `Minispiel ${type} wurde gestartet.` });
+  saveHostState();
+  broadcastState();
+  showGame();
+}
+
+function createPokerDeck() {
+  const suits = ["H", "D", "C", "S"];
+  const ranks = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+  const deck = [];
+  for (const suit of suits) {
+    for (const rank of ranks) deck.push({ suit, rank });
+  }
+  return deck.sort(() => Math.random() - 0.5);
+}
+
 function handleHostMessage(connection, data) {
   if (!data || typeof data !== "object") return;
+
+  if (data.type === "START_MINIGAME") {
+    if (!["cubes", "rectangles", "tower", "poker"].includes(data.game)) return;
+    startMinigame(data.game);
+    return;
+  }
+
+  if (data.type === "SUBMIT_MINIGAME") {
+    if (!lobbyState.phase?.startsWith("MINIGAME_") || lobbyState.minigame?.resolved) return;
+    const player = lobbyState.players.find(item => item.id === connection.playerId);
+    if (!player) return;
+    const game = lobbyState.minigame;
+    const now = Date.now();
+
+    if (game.type === "cubes") {
+      if (game.ranks.includes(player.id) || (game.wrongUntil[player.id] || 0) > now) return;
+      const answer = Number(data.answer);
+      const count = lobbyState.cubeCount;
+      if (!Number.isInteger(answer) || Number.isNaN(answer)) return;
+      if (answer === count) {
+        game.ranks.push(player.id);
+        if (game.ranks.length === lobbyState.players.filter(p => p.connected).length - 1) game.resolved = true;
+      } else {
+        const lockSeconds = player.minigameOneAdvantage === "confident" ? 40 : player.cubesFirstErrorImmune ? 0 : 20;
+        if (lockSeconds > 0) game.wrongUntil[player.id] = now + lockSeconds * 1000;
+      }
+    }
+
+    if (game.type === "rectangles") {
+      const answer = Number(data.answer);
+      const expected = (game.rows * (game.rows + 1) / 2) * (game.columns * (game.columns + 1) / 2);
+      if (answer === expected) {
+        game.wins[player.id] = (game.wins[player.id] || 0) + 1;
+        if (game.wins[player.id] >= 2) game.ranks.push(player.id);
+        if (game.ranks.length >= lobbyState.players.filter(p => p.connected).length) game.resolved = true;
+      }
+    }
+
+    if (game.type === "tower") {
+      const bid = Number(data.answer);
+      if (Number.isInteger(bid) && bid > 0) game.bids[player.id] = bid;
+    }
+
+    if (game.type === "poker") {
+      if (!Array.isArray(data.positions)) return;
+      const positions = data.positions.map(Number).filter((value, index, array) =>
+        Number.isInteger(value) && value >= 0 && value < 16 && array.indexOf(value) === index
+      ).slice(0, 2);
+      if (positions.length === 2) game.selections[player.id] = positions;
+    }
+
+    saveHostState();
+    broadcastState();
+    renderGame();
+    return;
+  }
 
   if (data.type === "START_DECISION") {
     if (lobbyState.phase !== "LOBBY") return;
@@ -559,12 +672,207 @@ function formatRemaining(deadline) {
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 }
 
+function renderMinigame() {
+  const game = lobbyState.minigame;
+  elements.choiceCard.hidden = false;
+  elements.gameConnectionStatus.textContent = game.resolved ? "Minispiel beendet" : "Minispiel aktiv";
+  elements.choiceOptions.replaceChildren();
+  elements.choiceDescription.textContent = "";
+  elements.choiceTimer.textContent = "Aktiv";
+  elements.hostControls.classList.toggle("hidden", !isHost);
+  elements.resolveChoice.disabled = false;
+
+  if (game.type === "cubes") {
+    elements.gamePhaseLabel.textContent = "Minispiel 1";
+    elements.gameTitle.textContent = "Count the Cubes";
+    elements.choiceDescription.textContent = "Zählt alle Würfel, einschließlich der verdeckten Würfel.";
+    const cubeView = document.createElement("div");
+    cubeView.className = "cube-preview";
+    cubeView.textContent = "🧊".repeat(12);
+    const form = document.createElement("div");
+    form.className = "join-row";
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = "0";
+    input.placeholder = "Gesamtanzahl";
+    input.id = "cube-answer";
+    const submit = document.createElement("button");
+    submit.textContent = "Antwort senden";
+    submit.onclick = () => submitMinigameAnswer(input.value);
+    form.append(input, submit);
+    elements.choiceOptions.append(cubeView, form);
+    elements.submissionCount.textContent = `${game.ranks.length} richtig`;
+  } else if (game.type === "rectangles") {
+    elements.gamePhaseLabel.textContent = "Minispiel 2";
+    elements.gameTitle.textContent = "Count the Rectangles";
+    elements.choiceDescription.textContent = `Zählt alle Rechtecke in einem ${game.rows} × ${game.columns} Raster.`;
+    const grid = document.createElement("div");
+    grid.className = "rectangle-preview";
+    grid.style.setProperty("--columns", game.columns);
+    grid.textContent = "■ ".repeat(game.rows * game.columns);
+    const form = document.createElement("div");
+    form.className = "join-row";
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = "0";
+    input.placeholder = "Anzahl Rechtecke";
+    input.id = "rectangle-answer";
+    const submit = document.createElement("button");
+    submit.textContent = "Antwort senden";
+    submit.onclick = () => submitMinigameAnswer(input.value);
+    form.append(input, submit);
+    elements.choiceOptions.append(grid, form);
+    elements.submissionCount.textContent = `${Object.values(game.wins).filter(wins => wins >= 2).length} fertig`;
+  } else if (game.type === "tower") {
+    elements.gamePhaseLabel.textContent = "Minispiel 3";
+    elements.gameTitle.textContent = "Rechenturm";
+    elements.choiceDescription.textContent = `Zielzahl: ${game.target}. Nennt eure benötigte Zugzahl.`;
+    const form = document.createElement("div");
+    form.className = "join-row";
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = "1";
+    input.placeholder = "Zugzahl";
+    input.id = "tower-bid";
+    const submit = document.createElement("button");
+    submit.textContent = "Gebot senden";
+    submit.onclick = () => submitMinigameAnswer(input.value);
+    form.append(input, submit);
+    elements.choiceOptions.append(form);
+    elements.submissionCount.textContent = `${Object.keys(game.bids).length} Gebote`;
+  } else if (game.type === "poker") {
+    elements.gamePhaseLabel.textContent = "Minispiel 4";
+    elements.gameTitle.textContent = "Memory Poker";
+    elements.choiceDescription.textContent = "Wählt zwei Kartenpositionen aus dem 4 × 4-Raster.";
+    const grid = document.createElement("div");
+    grid.className = "poker-grid";
+    const selections = new Set(game.selections?.[getToken()] || []);
+    for (let index = 0; index < 16; index++) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.textContent = selections.has(index) ? "♥" : "?";
+      card.className = selections.has(index) ? "poker-card selected" : "poker-card";
+      card.onclick = () => {
+        if (selections.has(index)) selections.delete(index);
+        else if (selections.size < 2) selections.add(index);
+        submitPokerPositions([...selections]);
+      };
+      grid.append(card);
+    }
+    elements.choiceOptions.append(grid);
+    elements.submissionCount.textContent = `${Object.keys(game.selections).length} Auswahlen`;
+  }
+
+  if (game.resolved) {
+    elements.choiceDescription.textContent = "Das Minispiel wurde beendet.";
+  }
+
+  const names = lobbyState.minigame?.ranks || [];
+  const orderedGames = ["cubes", "rectangles", "tower", "poker"];
+  const index = orderedGames.indexOf(game.type);
+  elements.resolveChoice.textContent = game.resolved
+    ? (index < orderedGames.length - 1 ? "Nächstes Minispiel" : "Minispiele abgeschlossen")
+    : "Minispiel auflösen";
+  elements.resolveChoice.disabled = game.resolved && index === orderedGames.length - 1;
+}
+
+function submitMinigameAnswer(answer) {
+  if (!lobbyState?.phase?.startsWith("MINIGAME_")) return;
+  if (isHost) {
+    const hostPlayer = lobbyState.players.find(player => player.host);
+    if (!hostPlayer) return;
+    const game = lobbyState.minigame;
+    if (game.type === "tower") {
+      const bid = Number(answer);
+      if (Number.isInteger(bid) && bid > 0) game.bids[hostPlayer.id] = bid;
+    } else if (game.type === "rectangles") {
+      const expected = (game.rows * (game.rows + 1) / 2) * (game.columns * (game.columns + 1) / 2);
+      if (Number(answer) === expected) {
+        game.wins[hostPlayer.id] = (game.wins[hostPlayer.id] || 0) + 1;
+        if (game.wins[hostPlayer.id] >= 2) game.ranks.push(hostPlayer.id);
+      }
+    } else if (game.type === "cubes") {
+      if (Number(answer) === lobbyState.cubeCount && !game.ranks.includes(hostPlayer.id)) {
+        game.ranks.push(hostPlayer.id);
+      }
+    }
+    saveHostState();
+    broadcastState();
+    renderMinigame();
+  } else if (hostConnection) {
+    send(hostConnection, { type: "SUBMIT_MINIGAME", answer });
+  }
+}
+
+function submitPokerPositions(positions) {
+  if (!lobbyState?.minigame) return;
+  if (isHost) {
+    const hostPlayer = lobbyState.players.find(player => player.host);
+    if (!hostPlayer) return;
+    lobbyState.minigame.selections[hostPlayer.id] = positions;
+  } else if (hostConnection) {
+    send(hostConnection, { type: "SUBMIT_MINIGAME", positions });
+  }
+  saveHostState();
+  broadcastState();
+  renderMinigame();
+}
+
+function resolveMinigame() {
+  const game = lobbyState?.minigame;
+  if (!game) return;
+
+  lobbyState.scores ||= {};
+  lobbyState.eventLog ||= [];
+
+  if (game.type === "rectangles") {
+    for (const team of lobbyState.teams || []) {
+      const winning = team.memberIds.some(id => (game.wins[id] || 0) >= 2);
+      for (const id of team.memberIds) {
+        lobbyState.scores[id] ||= 0;
+        if (winning) lobbyState.scores[id] += 7 / 3;
+        else lobbyState.scores[id] -= 4 / 3;
+      }
+    }
+    for (const player of lobbyState.players) {
+      lobbyState.scores[player.id] ||= 0;
+      if (!lobbyState.teams?.some(team => team.memberIds.includes(player.id))) {
+        if ((game.wins[player.id] || 0) >= 2) lobbyState.scores[player.id] += 7;
+        else lobbyState.scores[player.id] -= 3;
+      }
+    }
+  }
+
+  if (game.type === "tower") {
+    const entries = Object.entries(game.bids).map(([id, bid]) => ({ id, bid }));
+    entries.sort((a, b) => a.bid - b.bid);
+    const lowest = entries[0];
+    if (lowest) {
+      const player = lobbyState.players.find(item => item.id === lowest.id);
+      if (player) {
+        lobbyState.scores[lowest.id] ||= 0;
+        lobbyState.scores[lowest.id] += 1;
+      }
+    }
+  }
+
+  game.resolved = true;
+  lobbyState.eventLog.push({ at: Date.now(), text: `Minispiel ${game.type} wurde aufgelöst.` });
+  saveHostState();
+  broadcastState();
+  renderGame();
+}
+
 function renderGame() {
   if (!lobbyState) return;
   const decision = lobbyState.decision;
   const resolved = Boolean(decision?.resolved);
   const number = decision?.number || 1;
   const config = DECISION_CONFIG[number];
+  if (lobbyState.phase?.startsWith("MINIGAME_") && lobbyState.minigame) {
+    renderMinigame();
+    return;
+  }
   elements.gameConnectionStatus.textContent = resolved
     ? "Aufgelöst"
     : "Entscheidung aktiv";
@@ -602,9 +910,9 @@ function renderGame() {
 
   elements.hostControls.classList.toggle("hidden", !isHost);
   elements.resolveChoice.textContent = resolved
-    ? (number < 7 ? "Nächste Entscheidung" : "Entscheidungen abgeschlossen")
+    ? (number < 7 ? "Nächste Entscheidung" : "Minispiel 1 starten")
     : "Entscheidung auflösen";
-  elements.resolveChoice.disabled = resolved && number >= 7;
+  elements.resolveChoice.disabled = false;
   elements.choiceTimer.textContent = resolved ? "Beendet" : formatRemaining(decision?.deadline);
 
   const sortedPlayers = [...lobbyState.players]
@@ -691,6 +999,8 @@ function createRoom(codeOverride = null) {
         prizeTopFive: saved?.prizeTopFive || [],
         memoryPokerExtraTime: saved?.memoryPokerExtraTime || false,
         eliminationMode: saved?.eliminationMode || null,
+        minigame: saved?.minigame || null,
+        cubeCount: saved?.cubeCount || null,
         players: saved?.players
           ? saved.players
           : [{
@@ -720,6 +1030,9 @@ function createRoom(codeOverride = null) {
 
       elements.connectionStatus.textContent = "Verbunden";
       if (lobbyState.phase?.startsWith("CHOICE_")) {
+        showLobby(code);
+        showGame();
+      } else if (lobbyState.phase?.startsWith("MINIGAME_")) {
         showLobby(code);
         showGame();
       } else {
@@ -823,6 +1136,8 @@ function handleClientMessage(data) {
     elements.connectionStatus.textContent = "Verbunden";
     if (lobbyState.phase?.startsWith("CHOICE_")) {
       showGame();
+    } else if (lobbyState.phase?.startsWith("MINIGAME_")) {
+      showGame();
     } else if (lobbyState.phase === "LOBBY") {
       elements.gamePanel.classList.add("hidden");
       elements.lobbyPanel.classList.remove("hidden");
@@ -897,9 +1212,24 @@ elements.choiceOptions.addEventListener("click", event => {
 
 elements.resolveChoice.addEventListener("click", () => {
   if (!isHost) return;
+  if (lobbyState.phase?.startsWith("MINIGAME_")) {
+    const game = lobbyState.minigame;
+    if (!game.resolved) {
+      resolveMinigame();
+    } else {
+      const next = {
+        cubes: "rectangles",
+        rectangles: "tower",
+        tower: "poker"
+      }[game.type];
+      if (next) startMinigame(next);
+    }
+    return;
+  }
   if (lobbyState.decision?.resolved) {
     const nextNumber = lobbyState.decision.number + 1;
     if (nextNumber <= 7) startDecision(nextNumber);
+    else startMinigame("cubes");
   } else {
     resolveDecision();
   }
