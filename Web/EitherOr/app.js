@@ -499,9 +499,16 @@ function resolveDecision() {
         token: "Token of Prize"
       };
       const topPlayers = [...lobbyState.players]
-        .sort((a, b) => (lobbyState.scores[b.id] || 0) - (lobbyState.scores[a.id] || 0))
+        .sort((a, b) =>
+          (lobbyState.scores[b.id] || 0) - (lobbyState.scores[a.id] || 0)
+          || a.name.localeCompare(b.name, "de")
+        )
         .slice(0, 5);
       lobbyState.prizeTopFive = topPlayers.map(player => player.id);
+      lobbyState.eventLog.push({
+        at: Date.now(),
+        text: `Preisgeld-Mission erreicht: ${topPlayers.map(player => player.name).join(", ")} erhalten den Gewinn und ein Token of Prize.`
+      });
     }
     for (const player of lobbyState.players) {
       if (player.choice === "personal") lobbyState.scores[player.id] += 5;
@@ -1979,9 +1986,17 @@ function renderScoreboard(includeDisconnected = false) {
     const item = document.createElement("li");
     const name = document.createElement("span");
     name.textContent = player.name;
+    if (lobbyState.prizeTopFive?.includes(player.id)) {
+      const prize = document.createElement("small");
+      prize.className = "prize-badge";
+      prize.textContent = "Gewinn";
+      item.append(name, prize);
+    } else {
+      item.append(name);
+    }
     const score = document.createElement("strong");
     score.textContent = `${lobbyState.scores?.[player.id] ?? 0} P`;
-    item.append(name, score);
+    item.append(score);
     elements.scoreList.append(item);
   }
 }
@@ -1995,7 +2010,12 @@ function renderFinal() {
   elements.submissionCount.textContent = `${lobbyState.players.length} Spieler`;
   elements.hostControls.classList.add("hidden");
   renderScoreboard(true);
-  setStatus(elements.gameStatus, "Alle Spielphasen sind abgeschlossen.");
+  setStatus(
+    elements.gameStatus,
+    lobbyState.prizeMission?.achieved
+      ? `Alle Spielphasen sind abgeschlossen. Die Top 5 erhalten den Gewinn und ein ${lobbyState.prizeMission.token}.`
+      : "Alle Spielphasen sind abgeschlossen."
+  );
 }
 
 function submitMinigameAnswer(answer) {
@@ -2285,6 +2305,15 @@ function renderGame() {
     button.classList.toggle("selected", ownChoice === choice);
     button.disabled = resolved || lobbyState.phase !== `CHOICE_${number}`;
     elements.choiceOptions.append(button);
+  }
+  if (resolved && number === 4 && lobbyState.prizeMission?.achieved) {
+    const prize = document.createElement("p");
+    prize.className = "prize-mission";
+    const winners = lobbyState.prizeTopFive
+      .map(id => lobbyState.players.find(item => item.id === id)?.name)
+      .filter(Boolean);
+    prize.textContent = `Preisgeld-Mission erreicht: ${winners.join(", ")} erhalten den Gewinn und ein Token of Prize.`;
+    elements.choiceOptions.append(prize);
   }
 
   elements.hostControls.classList.toggle("hidden", !isHost);
