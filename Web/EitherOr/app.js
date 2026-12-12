@@ -124,6 +124,8 @@ let selfToken = null;
 let ownPlayerId = null;
 let ownChoice = null;
 let timerHandle = null;
+let rectangleRoundTimer = null;
+let cubeUnlockTimer = null;
 
 function createToken() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -200,6 +202,16 @@ function loadHostState(code) {
 }
 
 function getPublicState() {
+  const game = lobbyState.minigame;
+  let publicMinigame = null;
+  if (game) {
+    publicMinigame = { ...game };
+    if (game.type === "rectangles" && game.puzzle) {
+      const publicPuzzle = { ...game.puzzle };
+      delete publicPuzzle.answer;
+      publicMinigame.puzzle = publicPuzzle;
+    }
+  }
   return {
     code: roomCode,
     phase: lobbyState.phase,
@@ -213,13 +225,13 @@ function getPublicState() {
     prizeTopFive: lobbyState.prizeTopFive,
     memoryPokerExtraTime: lobbyState.memoryPokerExtraTime,
     eliminationMode: lobbyState.eliminationMode,
-    minigame: lobbyState.minigame,
-    cubeCount: lobbyState.cubeCount,
+    minigame: publicMinigame,
     players: lobbyState.players.map(player => ({
       id: player.id,
       name: player.name,
       host: player.host,
       connected: player.connected,
+      cubesFirstErrorUsed: player.cubesFirstErrorUsed || false,
       score: lobbyState.scores?.[player.id] || 0,
       choice: lobbyState.decision?.resolved ? player.choice : null
     }))
@@ -361,8 +373,9 @@ function resolveDecision() {
     }
   } else if (number === 2) {
     const teamPlayers = lobbyState.players.filter(player => String(player.choice || "").startsWith("team"));
-    const teamMode = teamPlayers.some(player => String(player.choice).endsWith("buzzer")) ? "buzzer" : "input";
-    lobbyState.rectangleMode = teamMode;
+    const buzzerVotes = lobbyState.players.filter(player => String(player.choice || "").endsWith("buzzer")).length;
+    const inputVotes = lobbyState.players.filter(player => String(player.choice || "").endsWith("input")).length;
+    lobbyState.rectangleMode = buzzerVotes > inputVotes ? "buzzer" : "input";
     lobbyState.teams = [];
     for (let index = 0; index < teamPlayers.length; index += 3) {
       const members = teamPlayers.slice(index, index + 3);
@@ -439,15 +452,15 @@ function startMinigame(type) {
     ladderIndex: 0
   };
 
-  if (type === "rectangles") {
-    lobbyState.minigame.rows = 3 + Math.floor(Math.random() * 4);
-    lobbyState.minigame.columns = 3 + Math.floor(Math.random() * 4);
-  }
+  if (type === "rectangles") startNextRectangleRound(lobbyState.minigame);
   if (type === "tower") {
     lobbyState.minigame.target = 10 + Math.floor(Math.random() * 90);
   }
   if (type === "cubes") {
-    lobbyState.cubeCount = 18 + Math.floor(Math.random() * 35);
+    const cells = createCubeStructure();
+    lobbyState.minigame.cubeCells = createCubeShell(cells);
+    lobbyState.minigame.cubeShellVersion = 1;
+    lobbyState.cubeCount = cells.length;
   }
   if (type === "poker") {
     lobbyState.minigame.cards = createPokerDeck().sort(() => Math.random() - 0.5).slice(0, 16);
@@ -470,37 +483,228 @@ function createPokerDeck() {
   return deck.sort(() => Math.random() - 0.5);
 }
 
+function createCubeStructure() {
+  const cells = [];
+  for (let z = 0; z < 3; z++) {
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) cells.push({ x, y, z });
+    }
+  }
+  for (let y = 0; y < 3; y++) {
+    for (let x = 0; x < 3; x++) cells.push({ x, y, z: 3 });
+  }
+  for (let y = 0; y < 2; y++) {
+    for (let x = 0; x < 2; x++) cells.push({ x, y, z: 4 });
+  }
+  return cells;
+}
+
+function createCubeShell(cells) {
+  const occupied = new Set(cells.map(cell => `${cell.x},${cell.y},${cell.z}`));
+  const directions = [
+    [1, 0, 0], [-1, 0, 0],
+    [0, 1, 0], [0, -1, 0],
+    [0, 0, 1], [0, 0, -1]
+  ];
+  return cells.filter(cell => directions.some(([dx, dy, dz]) =>
+    !occupied.has(`${cell.x + dx},${cell.y + dy},${cell.z + dz}`)
+  ));
+}
+
+function countRectanglesWithSum(values, target) {
+  const rows = values.length;
+  const columns = values[0].length;
+  let count = 0;
+  for (let top = 0; top < rows; top++) {
+    const columnSums = Array(columns).fill(0);
+    for (let bottom = top; bottom < rows; bottom++) {
+      for (let column = 0; column < columns; column++) {
+        columnSums[column] += values[bottom][column];
+      }
+      for (let left = 0; left < columns; left++) {
+        let sum = 0;
+        for (let right = left; right < columns; right++) {
+          sum += columnSums[right];
+          if (sum === target) count++;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+function createRectanglePuzzle() {
+  const rows = 4;
+  const columns = 4;
+  const values = Array.from({ length: rows }, () =>
+    Array.from({ length: columns }, () => 1 + Math.floor(Math.random() * 9))
+  );
+  const targetCounts = new Map();
+  for (let top = 0; top < rows; top++) {
+    for (let left = 0; left < columns; left++) {
+      let sum = 0;
+      for (let bottom = top; bottom < rows; bottom++) {
+        for (let right = left; right < columns; right++) {
+          sum = 0;
+          for (let y = top; y <= bottom; y++) {
+            for (let x = left; x <= right; x++) sum += values[y][x];
+          }
+          targetCounts.set(sum, (targetCounts.get(sum) || 0) + 1);
+        }
+      }
+    }
+  }
+  const repeatedTargets = [...targetCounts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([target]) => target);
+  const targets = repeatedTargets.length ? repeatedTargets : [...targetCounts.keys()];
+  const target = targets[Math.floor(Math.random() * targets.length)];
+  return {
+    rows,
+    columns,
+    values,
+    target,
+    answer: countRectanglesWithSum(values, target)
+  };
+}
+
+function currentPlayerId() {
+  if (isHost) return lobbyState?.players.find(player => player.host)?.id || null;
+  return ownPlayerId || getToken();
+}
+
+function processCubeAnswer(player, answer) {
+  const game = lobbyState.minigame;
+  if (!Number.isInteger(answer)) return "invalid";
+  if (game.ranks.includes(player.id)) return "done";
+  if ((game.wrongUntil[player.id] || 0) > Date.now()) return "locked";
+
+  if (answer === lobbyState.cubeCount) {
+    game.ranks.push(player.id);
+    const connectedCount = lobbyState.players.filter(item => item.connected).length;
+    if (connectedCount > 1 && game.ranks.length >= connectedCount - 1) game.resolved = true;
+    return "correct";
+  }
+
+  const immune = player.cubesFirstErrorImmune && !player.cubesFirstErrorUsed;
+  if (immune) {
+    player.cubesFirstErrorUsed = true;
+    game.wrongUntil[player.id] = 0;
+    return "immune";
+  } else {
+    const seconds = player.minigameOneAdvantage === "confident" ? 40 : 20;
+    game.wrongUntil[player.id] = Date.now() + seconds * 1000;
+    return "incorrect";
+  }
+}
+
+function startNextRectangleRound(game) {
+  game.roundNumber = (game.roundNumber || 0) + 1;
+  game.puzzle = createRectanglePuzzle();
+  game.roundWinnerId = null;
+  game.roundLockedPlayers = {};
+  game.buzzedBy = null;
+  game.nextRoundAt = null;
+  game.lastRoundResult = null;
+  game.awaitingFinalization = false;
+}
+
+function scheduleNextRectangleRound() {
+  const game = lobbyState?.minigame;
+  if (!isHost || game?.type !== "rectangles" || !game.roundWinnerId || rectangleRoundTimer) return;
+  const winningRound = game.roundNumber;
+  game.nextRoundAt ||= Date.now() + 1800;
+  saveHostState();
+  rectangleRoundTimer = setTimeout(() => {
+    rectangleRoundTimer = null;
+    if (
+      !lobbyState ||
+      lobbyState.phase !== "MINIGAME_RECTANGLES" ||
+      lobbyState.minigame?.roundNumber !== winningRound ||
+      !lobbyState.minigame.roundWinnerId
+    ) return;
+    const activePlayers = lobbyState.players.filter(player => player.connected);
+    if (activePlayers.every(player => (lobbyState.minigame.wins[player.id] || 0) >= 2)) {
+      lobbyState.minigame.nextRoundAt = null;
+      lobbyState.minigame.awaitingFinalization = true;
+    } else {
+      startNextRectangleRound(lobbyState.minigame);
+    }
+    saveHostState();
+    broadcastState();
+    renderGame();
+  }, Math.max(0, game.nextRoundAt - Date.now()));
+}
+
+function processRectangleBuzz(player) {
+  const game = lobbyState.minigame;
+  if (game.roundWinnerId || game.roundLockedPlayers[player.id] || (game.wins[player.id] || 0) >= 2) return;
+  if (lobbyState.rectangleMode !== "buzzer" || game.buzzedBy) return;
+  game.buzzedBy = player.id;
+  saveHostState();
+  broadcastState();
+  renderGame();
+}
+
+function processRectangleAnswer(player, answer) {
+  const game = lobbyState.minigame;
+  if (
+    game.roundWinnerId ||
+    game.roundLockedPlayers[player.id] ||
+    (game.wins[player.id] || 0) >= 2 ||
+    !Number.isInteger(answer)
+  ) return "invalid";
+  if (lobbyState.rectangleMode === "buzzer" && game.buzzedBy !== player.id) return "not-buzzed";
+  if (answer === game.puzzle.answer) {
+    game.roundWinnerId = player.id;
+    game.wins[player.id] = (game.wins[player.id] || 0) + 1;
+    if (game.wins[player.id] >= 2 && !game.ranks.includes(player.id)) game.ranks.push(player.id);
+    const winner = lobbyState.players.find(item => item.id === player.id);
+    game.lastRoundResult = `${winner?.name || "Spieler"} gewinnt Runde ${game.roundNumber}.`;
+    scheduleNextRectangleRound();
+    return "correct";
+  } else {
+    game.roundLockedPlayers[player.id] = true;
+    if (game.buzzedBy === player.id) game.buzzedBy = null;
+    return "incorrect";
+  }
+}
+
 function handleHostMessage(connection, data) {
   if (!data || typeof data !== "object") return;
+
+  if (data.type === "BUZZ_RECTANGLES") {
+    if (lobbyState.phase !== "MINIGAME_RECTANGLES" || lobbyState.minigame?.resolved) return;
+    const player = lobbyState.players.find(item => item.id === connection.playerId);
+    if (!player) return;
+    processRectangleBuzz(player);
+    return;
+  }
 
   if (data.type === "SUBMIT_MINIGAME") {
     if (!lobbyState.phase?.startsWith("MINIGAME_") || lobbyState.minigame?.resolved) return;
     const player = lobbyState.players.find(item => item.id === connection.playerId);
     if (!player) return;
     const game = lobbyState.minigame;
-    const now = Date.now();
+    let feedback = "";
+    let feedbackType = "";
 
     if (game.type === "cubes") {
-      if (game.ranks.includes(player.id) || (game.wrongUntil[player.id] || 0) > now) return;
-      const answer = Number(data.answer);
-      const count = lobbyState.cubeCount;
-      if (!Number.isInteger(answer) || Number.isNaN(answer)) return;
-      if (answer === count) {
-        game.ranks.push(player.id);
-        if (game.ranks.length === lobbyState.players.filter(p => p.connected).length - 1) game.resolved = true;
-      } else {
-        const lockSeconds = player.minigameOneAdvantage === "confident" ? 40 : player.cubesFirstErrorImmune ? 0 : 20;
-        if (lockSeconds > 0) game.wrongUntil[player.id] = now + lockSeconds * 1000;
+      const result = processCubeAnswer(player, Number(data.answer));
+      if (result === "correct") feedback = "Richtige Zahl!";
+      if (result === "immune") feedback = "Falsch, aber deine erste Fehlantwort ist ohne Sperre.";
+      if (result === "incorrect") {
+        feedback = "Falsche Antwort. Deine Eingabe ist vorübergehend gesperrt.";
+        feedbackType = "error";
       }
     }
 
     if (game.type === "rectangles") {
-      const answer = Number(data.answer);
-      const expected = (game.rows * (game.rows + 1) / 2) * (game.columns * (game.columns + 1) / 2);
-      if (answer === expected) {
-        game.wins[player.id] = (game.wins[player.id] || 0) + 1;
-        if (game.wins[player.id] >= 2) game.ranks.push(player.id);
-        if (game.ranks.length >= lobbyState.players.filter(p => p.connected).length) game.resolved = true;
+      const result = processRectangleAnswer(player, Number(data.answer));
+      if (result === "correct") feedback = game.lastRoundResult;
+      if (result === "incorrect") {
+        feedback = "Falsche Antwort: Für diese Runde gesperrt.";
+        feedbackType = "error";
       }
     }
 
@@ -519,6 +723,7 @@ function handleHostMessage(connection, data) {
 
     saveHostState();
     broadcastState();
+    if (feedback) send(connection, { type: "MINIGAME_FEEDBACK", message: feedback, status: feedbackType });
     renderGame();
     return;
   }
@@ -614,6 +819,36 @@ function formatRemaining(deadline) {
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 }
 
+function renderCubeStructure(container, cells) {
+  const scene = document.createElement("div");
+  scene.className = "cube-scene";
+  scene.setAttribute("role", "img");
+  scene.setAttribute("aria-label", "Langsam rotierendes dreidimensionales Würfelgebilde");
+  const structure = document.createElement("div");
+  structure.className = "cube-structure";
+  const unit = 34;
+  const width = 4;
+  const height = 4;
+  const depth = 5;
+  const half = unit / 2;
+  for (const cell of cells) {
+    const cube = document.createElement("div");
+    cube.className = "cubelet";
+    cube.style.left = `${(cell.x - (width - 1) / 2) * unit}px`;
+    cube.style.top = `${((height - 1) / 2 - cell.y) * unit}px`;
+    cube.style.transform = `translateZ(${(cell.z - (depth - 1) / 2) * unit}px)`;
+    for (const faceName of ["front", "back", "left", "right", "top", "bottom"]) {
+      const face = document.createElement("span");
+      face.className = `cube-face ${faceName}`;
+      face.style.setProperty("--half-cube", `${half}px`);
+      cube.append(face);
+    }
+    structure.append(cube);
+  }
+  scene.append(structure);
+  container.append(scene);
+}
+
 function renderMinigame() {
   const game = lobbyState.minigame;
   elements.choiceCard.hidden = false;
@@ -627,44 +862,102 @@ function renderMinigame() {
   if (game.type === "cubes") {
     elements.gamePhaseLabel.textContent = "Minispiel 1";
     elements.gameTitle.textContent = "Count the Cubes";
-    elements.choiceDescription.textContent = "Zählt alle Würfel, einschließlich der verdeckten Würfel.";
-    const cubeView = document.createElement("div");
-    cubeView.className = "cube-preview";
-    cubeView.textContent = "🧊".repeat(12);
+    elements.choiceDescription.textContent = "Zählt alle Würfel des langsam rotierenden 3D-Gebildes, auch die verdeckten im Inneren.";
+    renderCubeStructure(elements.choiceOptions, game.cubeCells || []);
     const form = document.createElement("div");
     form.className = "join-row";
     const input = document.createElement("input");
     input.type = "number";
     input.min = "0";
+    input.required = true;
     input.placeholder = "Gesamtanzahl";
     input.id = "cube-answer";
     const submit = document.createElement("button");
     submit.textContent = "Antwort senden";
     submit.onclick = () => submitMinigameAnswer(input.value);
+    const playerId = currentPlayerId();
+    const isLocked = (game.wrongUntil[playerId] || 0) > Date.now();
+    const alreadyRanked = game.ranks.includes(playerId);
+    const firstErrorUsed = lobbyState.players.find(player => player.id === playerId)?.cubesFirstErrorUsed;
+    input.disabled = game.resolved || isLocked || alreadyRanked;
+    submit.disabled = input.disabled;
+    if (isLocked && !cubeUnlockTimer) {
+      cubeUnlockTimer = setTimeout(() => {
+        cubeUnlockTimer = null;
+        renderGame();
+      }, game.wrongUntil[playerId] - Date.now());
+    }
     form.append(input, submit);
-    elements.choiceOptions.append(cubeView, form);
+    elements.choiceOptions.append(form);
     elements.submissionCount.textContent = `${game.ranks.length} richtig`;
+    setStatus(
+      elements.gameStatus,
+      alreadyRanked
+        ? "Du hast die richtige Zahl bereits eingegeben."
+        : isLocked
+          ? `Eingabe gesperrt: ${formatRemaining(game.wrongUntil[playerId])}`
+          : firstErrorUsed
+            ? "Deine erste Fehlantwort war ohne Sperre."
+          : ""
+    );
   } else if (game.type === "rectangles") {
     elements.gamePhaseLabel.textContent = "Minispiel 2";
     elements.gameTitle.textContent = "Count the Rectangles";
-    elements.choiceDescription.textContent = `Zählt alle Rechtecke in einem ${game.rows} × ${game.columns} Raster.`;
+    elements.choiceDescription.textContent = `Wie viele zusammenhängende Rechtecke ergeben die Zielsumme ${game.puzzle.target}?`;
     const grid = document.createElement("div");
-    grid.className = "rectangle-preview";
-    grid.style.setProperty("--columns", game.columns);
-    grid.textContent = "■ ".repeat(game.rows * game.columns);
+    grid.className = "number-grid-wrap";
+    const table = document.createElement("table");
+    table.className = "number-grid";
+    for (const row of game.puzzle.values) {
+      const tableRow = document.createElement("tr");
+      for (const value of row) {
+        const cell = document.createElement("td");
+        cell.textContent = String(value);
+        tableRow.append(cell);
+      }
+      table.append(tableRow);
+    }
+    grid.append(table);
+    const target = document.createElement("p");
+    target.className = "target-sum";
+    target.textContent = `Zielsumme: ${game.puzzle.target}`;
     const form = document.createElement("div");
     form.className = "join-row";
     const input = document.createElement("input");
     input.type = "number";
     input.min = "0";
+    input.required = true;
     input.placeholder = "Anzahl Rechtecke";
     input.id = "rectangle-answer";
     const submit = document.createElement("button");
     submit.textContent = "Antwort senden";
     submit.onclick = () => submitMinigameAnswer(input.value);
+    const playerId = currentPlayerId();
+    const locked = Boolean(game.roundLockedPlayers[playerId]);
+    const completed = (game.wins[playerId] || 0) >= 2;
+    const canAnswer = !game.resolved && !game.roundWinnerId && !locked && !completed;
+    const buzz = document.createElement("button");
+    buzz.type = "button";
+    buzz.className = "secondary";
+    buzz.textContent = game.buzzedBy === playerId ? "Du hast den Buzz" : "Buzzern";
+    buzz.hidden = lobbyState.rectangleMode !== "buzzer";
+    buzz.disabled = !canAnswer || Boolean(game.buzzedBy);
+    buzz.onclick = () => submitRectangleBuzz();
+    const hasTurn = lobbyState.rectangleMode !== "buzzer" || game.buzzedBy === playerId;
+    input.disabled = !canAnswer || !hasTurn;
+    submit.disabled = input.disabled;
     form.append(input, submit);
-    elements.choiceOptions.append(grid, form);
-    elements.submissionCount.textContent = `${Object.values(game.wins).filter(wins => wins >= 2).length} fertig`;
+    elements.choiceOptions.append(grid, target, buzz, form);
+    elements.submissionCount.textContent = `Runde ${game.roundNumber} · ${Object.values(game.wins).filter(wins => wins >= 2).length} fertig`;
+    const status = game.lastRoundResult
+      || (game.roundWinnerId
+        ? "Nächste Runde startet gleich."
+        : locked
+          ? "Falsche Antwort: Für diese Runde gesperrt."
+          : completed
+            ? "Du bist mit zwei Rundensiegen fertig."
+            : "");
+    setStatus(elements.gameStatus, status, locked ? "error" : "success");
   } else if (game.type === "tower") {
     elements.gamePhaseLabel.textContent = "Minispiel 3";
     elements.gameTitle.textContent = "Rechenturm";
@@ -713,20 +1006,14 @@ function renderMinigame() {
     ? nextFlowLabel()
     : "Minispiel auflösen";
   elements.resolveChoice.disabled = false;
+  renderScoreboard();
 }
 
-function renderFinal() {
+function renderScoreboard(includeDisconnected = false) {
   const sortedPlayers = [...lobbyState.players].sort((a, b) =>
     ((lobbyState.scores?.[b.id] ?? 0) - (lobbyState.scores?.[a.id] ?? 0))
     || a.name.localeCompare(b.name, "de")
-  );
-  elements.choiceCard.hidden = true;
-  elements.gamePhaseLabel.textContent = "Spiel abgeschlossen";
-  elements.gameTitle.textContent = "Finale Rangliste";
-  elements.gameConnectionStatus.textContent = "Final";
-  elements.choiceTimer.textContent = "Beendet";
-  elements.submissionCount.textContent = `${sortedPlayers.length} Spieler`;
-  elements.hostControls.classList.add("hidden");
+  ).filter(player => includeDisconnected || player.connected);
   elements.scoreList.replaceChildren();
   for (const player of sortedPlayers) {
     const item = document.createElement("li");
@@ -737,11 +1024,26 @@ function renderFinal() {
     item.append(name, score);
     elements.scoreList.append(item);
   }
+}
+
+function renderFinal() {
+  elements.choiceCard.hidden = true;
+  elements.gamePhaseLabel.textContent = "Spiel abgeschlossen";
+  elements.gameTitle.textContent = "Finale Rangliste";
+  elements.gameConnectionStatus.textContent = "Final";
+  elements.choiceTimer.textContent = "Beendet";
+  elements.submissionCount.textContent = `${lobbyState.players.length} Spieler`;
+  elements.hostControls.classList.add("hidden");
+  renderScoreboard(true);
   setStatus(elements.gameStatus, "Alle Spielphasen sind abgeschlossen.");
 }
 
 function submitMinigameAnswer(answer) {
   if (!lobbyState?.phase?.startsWith("MINIGAME_")) return;
+  if (typeof answer === "string" && !answer.trim()) {
+    setStatus(elements.gameStatus, "Bitte zuerst eine Antwort eingeben.", "error");
+    return;
+  }
   if (isHost) {
     const hostPlayer = lobbyState.players.find(player => player.host);
     if (!hostPlayer) return;
@@ -750,21 +1052,42 @@ function submitMinigameAnswer(answer) {
       const bid = Number(answer);
       if (Number.isInteger(bid) && bid > 0) game.bids[hostPlayer.id] = bid;
     } else if (game.type === "rectangles") {
-      const expected = (game.rows * (game.rows + 1) / 2) * (game.columns * (game.columns + 1) / 2);
-      if (Number(answer) === expected) {
-        game.wins[hostPlayer.id] = (game.wins[hostPlayer.id] || 0) + 1;
-        if (game.wins[hostPlayer.id] >= 2) game.ranks.push(hostPlayer.id);
-      }
+      const result = processRectangleAnswer(hostPlayer, Number(answer));
+      setStatus(
+        elements.gameStatus,
+        result === "correct" ? game.lastRoundResult : result === "incorrect" ? "Falsche Antwort: Für diese Runde gesperrt." : "",
+        result === "incorrect" ? "error" : "success"
+      );
     } else if (game.type === "cubes") {
-      if (Number(answer) === lobbyState.cubeCount && !game.ranks.includes(hostPlayer.id)) {
-        game.ranks.push(hostPlayer.id);
-      }
+      const result = processCubeAnswer(hostPlayer, Number(answer));
+      setStatus(
+        elements.gameStatus,
+        result === "correct"
+          ? "Richtige Zahl!"
+          : result === "immune"
+            ? "Falsch, aber deine erste Fehlantwort ist ohne Sperre."
+            : result === "incorrect"
+              ? "Falsche Antwort. Deine Eingabe ist vorübergehend gesperrt."
+              : "",
+        result === "incorrect" ? "error" : "success"
+      );
     }
     saveHostState();
     broadcastState();
-    renderMinigame();
+    renderGame();
   } else if (hostConnection) {
     send(hostConnection, { type: "SUBMIT_MINIGAME", answer });
+  }
+}
+
+function submitRectangleBuzz() {
+  if (lobbyState?.phase !== "MINIGAME_RECTANGLES") return;
+  if (isHost) {
+    const player = lobbyState.players.find(item => item.host);
+    if (!player) return;
+    processRectangleBuzz(player);
+  } else if (hostConnection) {
+    send(hostConnection, { type: "BUZZ_RECTANGLES" });
   }
 }
 
@@ -883,22 +1206,7 @@ function renderGame() {
   elements.resolveChoice.disabled = false;
   elements.choiceTimer.textContent = resolved ? "Beendet" : formatRemaining(decision?.deadline);
 
-  const sortedPlayers = [...lobbyState.players]
-    .filter(player => player.connected)
-    .sort((a, b) =>
-      ((lobbyState.scores?.[b.id] ?? b.score ?? 0) - (lobbyState.scores?.[a.id] ?? a.score ?? 0))
-      || a.name.localeCompare(b.name, "de")
-    );
-  elements.scoreList.replaceChildren();
-  for (const player of sortedPlayers) {
-    const item = document.createElement("li");
-    const name = document.createElement("span");
-    name.textContent = player.name;
-    const score = document.createElement("strong");
-    score.textContent = `${lobbyState.scores?.[player.id] ?? player.score ?? 0} P`;
-    item.append(name, score);
-    elements.scoreList.append(item);
-  }
+  renderScoreboard();
 
   if (timerHandle) clearInterval(timerHandle);
   if (!resolved && decision?.deadline) {
@@ -996,6 +1304,26 @@ function createRoom(codeOverride = null) {
         if (lobbyState.phase?.startsWith("CHOICE_")) ownChoice = hostPlayer.choice || null;
       }
 
+      if (lobbyState.minigame?.type === "cubes") {
+        if (lobbyState.minigame.cubeShellVersion !== 1) {
+          const cells = lobbyState.minigame.cubeCells?.length
+            ? lobbyState.minigame.cubeCells
+            : createCubeStructure();
+          lobbyState.cubeCount ||= cells.length;
+          lobbyState.minigame.cubeCells = createCubeShell(cells);
+          lobbyState.minigame.cubeShellVersion = 1;
+        }
+        lobbyState.cubeCount ||= createCubeStructure().length;
+        lobbyState.minigame.wrongUntil ||= {};
+        lobbyState.minigame.ranks ||= [];
+      }
+      if (lobbyState.minigame?.type === "rectangles") {
+        lobbyState.minigame.wins ||= {};
+        lobbyState.minigame.ranks ||= [];
+        lobbyState.minigame.roundLockedPlayers ||= {};
+        if (!lobbyState.minigame.puzzle) startNextRectangleRound(lobbyState.minigame);
+      }
+
       elements.connectionStatus.textContent = "Verbunden";
       if (lobbyState.phase?.startsWith("CHOICE_")) {
         showLobby(code);
@@ -1010,6 +1338,13 @@ function createRoom(codeOverride = null) {
         showLobby(code);
       }
       saveHostState();
+      if (
+        lobbyState.phase === "MINIGAME_RECTANGLES" &&
+        lobbyState.minigame?.roundWinnerId &&
+        lobbyState.minigame.nextRoundAt
+      ) {
+        scheduleNextRectangleRound();
+      }
       setStatus(elements.lobbyStatus, "Der Raum ist bereit.");
     });
     peer.on("connection", connection => addHostConnection(connection));
@@ -1090,6 +1425,11 @@ function joinRoom() {
 
 function handleClientMessage(data) {
   if (!data || typeof data !== "object") return;
+
+  if (data.type === "MINIGAME_FEEDBACK") {
+    setStatus(elements.gameStatus, data.message, data.status || "");
+    return;
+  }
 
   if (data.type === "WELCOME") {
     lobbyState = data.state;
