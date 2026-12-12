@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Either Or - Lobby</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="app-shell">
+    <section class="panel" id="entry-panel">
+      <div class="brand">
+        <p class="eyebrow">Partyspiel</p>
+        <h1>Either Or</h1>
+      </div>
+
+      <div class="stack">
+        <label for="player-name">Spielername</label>
+        <input id="player-name" maxlength="24" autocomplete="name" placeholder="Dein Name">
+      </div>
+
+      <div class="actions">
+        <button class="primary" id="create-room">Raum erstellen</button>
+        <div class="join-row">
+          <label class="sr-only" for="room-code">Raumcode</label>
+          <input id="room-code" maxlength="6" autocomplete="off" placeholder="Raumcode">
+          <button id="join-room">Beitreten</button>
+        </div>
+      </div>
+      <p class="status" id="entry-status" role="status"></p>
+    </section>
+
+    <section class="panel hidden" id="lobby-panel">
+      <div class="lobby-header">
+        <div>
+          <p class="eyebrow">Raum</p>
+          <h1 id="room-heading"></h1>
+        </div>
+        <span class="connection" id="connection-status">Verbinde...</span>
+      </div>
+
+      <div class="room-code-card">
+        <span>Raumcode</span>
+        <strong id="room-code-display"></strong>
+        <button id="copy-code">Kopieren</button>
+      </div>
+
+      <div class="player-heading">
+        <h2>Teilnehmende</h2>
+        <span id="player-count">0 / 24</span>
+      </div>
+      <ol class="player-list" id="player-list"></ol>
+
+      <div class="lobby-actions">
+        <button id="leave-room" class="secondary">Verlassen</button>
+        <button id="start-game" class="primary hidden">Spiel starten</button>
+      </div>
+      <p class="status" id="lobby-status" role="status"></p>
+    </section>
+
+    <section class="panel hidden" id="game-panel">
+      <div class="lobby-header">
+        <div>
+          <p class="eyebrow" id="game-phase-label">Entscheidung 1</p>
+          <h1 id="game-title">Selbstbewusstsein vs. Vorsicht</h1>
+        </div>
+        <span class="connection" id="game-connection-status">Verbunden</span>
+      </div>
+
+      <div class="choice-card" id="choice-card">
+        <p class="choice-description" id="choice-description">
+          Entscheidet euch geheim. Die Auswahl bleibt bis zur Auflösung verborgen.
+        </p>
+        <div class="choice-options" id="choice-options">
+          <button class="choice-option" data-choice="confident">
+            <strong>Selbstbewusstsein</strong>
+            <span>+2 Punkte zum Start von Minispiel 1<br>Bei einem Fehler: Sperre 40 Sekunden</span>
+          </button>
+          <button class="choice-option" data-choice="cautious">
+            <strong>Vorsicht</strong>
+            <span>0 Punkte zum Start<br>Beim ersten Fehler: keine 20-Sekunden-Sperre</span>
+          </button>
+        </div>
+        <p class="status" id="choice-status" role="status"></p>
+      </div>
+
+      <div class="game-meta">
+        <div>
+          <span>Abgabeschluss</span>
+          <strong id="choice-timer">--:--</strong>
+        </div>
+        <div>
+          <span>Abgegeben</span>
+          <strong id="submission-count">0 / 0</strong>
+        </div>
+      </div>
+
+      <div class="scoreboard">
+        <div class="scoreboard-heading">
+          <h2>Punktestand</h2>
+          <span>Live</span>
+        </div>
+        <ol id="score-list"></ol>
+      </div>
+
+      <div class="host-controls hidden" id="host-controls">
+        <button class="secondary" id="cancel-choice">Zur Lobby</button>
+        <button class="primary" id="resolve-choice">Entscheidung auflösen</button>
+      </div>
+      <p class="status" id="game-status" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>
