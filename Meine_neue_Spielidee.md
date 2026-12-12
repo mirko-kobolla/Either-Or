@@ -42,8 +42,8 @@ Nachdem alle 10 Entscheidungen und 4 Minispiele durchgespielt sind, entscheidet 
 
 ### 2. Count the Rectangles (Rechtecke zählen)
 * **Ziel:** In einem Zahlenraster alle zusammenhängenden Rechtecke (einschließlich Quadraten) finden, deren Zahlen zusammen eine vorgegebene Zielsumme ergeben, und die Anzahl dieser Rechtecke korrekt nennen.
-* **Ablauf:** Vorab wählen die Spieler in Entscheidung 2, ob sie als 3er-Team oder als Einzelspieler antreten. Zusätzlich wird festgelegt, ob der Eingabemodus oder der Buzzermodus gespielt wird. Es gibt genau ein Zahlenraster und eine Zielsumme. Im Eingabemodus geben alle Spieler gleichzeitig ihre Antwort ein. Im Buzzermodus erhält der schnellste Spieler die Eingabefreigabe. Die schnellste richtige Antwort gewinnt; damit ist das Minispiel beendet.
-* **Sperre:** Eine falsche Antwort sperrt den Spieler für den Rest dieser Runde; im Buzzermodus kann danach ein anderer Spieler buzzern.
+* **Ablauf:** Vorab wählen die Spieler in Entscheidung 2, ob sie als 3er-Team oder als Einzelspieler antreten. Zusätzlich wird festgelegt, ob der Eingabemodus oder der Buzzermodus gespielt wird. Pro Runde werden ein Zahlenraster und eine Zielsumme gezeigt. Im Eingabemodus geben alle Spieler gleichzeitig ihre Antwort ein. Im Buzzermodus erhält der schnellste Spieler die Eingabefreigabe. Die schnellste richtige Antwort gewinnt die Runde; danach erscheint ein neues Zahlenraster mit einer neuen Zielsumme.
+* **Ausscheiden & Sperre:** Wer 2-mal gewonnen hat, ist fertig und nimmt an weiteren Runden nicht mehr teil. Eine falsche Antwort sperrt den Spieler nur für die aktuelle Runde; mit dem nächsten Zahlenraster darf er wieder antworten oder buzzern.
 * **Wertung:** 3er-Teams teilen sich **+7 Punkte** (Verteilung folgt in Entscheidung 3) oder verlieren gemeinsam **-4 Punkte**. Einzelspieler erhalten **+7 Punkte** oder verlieren **-3 Punkte**.
 
 ### 3. Rechenturm (Tower of Equations)
