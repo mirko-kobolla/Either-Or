@@ -3,6 +3,7 @@
 const MAX_PLAYERS = 24;
 const STORAGE_PREFIX = "either-or:";
 const TOWER_BLOCKS = ["3", "-2", "+5", "-7", "+7", "×3", "×5", "+3", "5", "+2", "-5", "2", "-3", "7", "×2", "×7"];
+const TOWER_BUILD_DURATION = 30_000;
 const POKER_MEMORY_DURATION = 30_000;
 const peerConfig = {
   debug: 1
@@ -127,6 +128,7 @@ let ownPlayerId = null;
 let ownChoice = null;
 let timerHandle = null;
 let rectangleRoundTimer = null;
+let towerBuildTimer = null;
 let cubeUnlockTimer = null;
 let pokerMemoryTimer = null;
 
@@ -511,6 +513,7 @@ function resolveDecision() {
 function startMinigame(type) {
   if (!lobbyState) return;
   clearTimeout(pokerMemoryTimer);
+  clearTimeout(towerBuildTimer);
   lobbyState.phase = `MINIGAME_${type.toUpperCase()}`;
   lobbyState.minigame = {
     type,
@@ -534,8 +537,7 @@ function startMinigame(type) {
 
   if (type === "rectangles") startNextRectangleRound(lobbyState.minigame);
   if (type === "tower") {
-    lobbyState.minigame.target = 10 + Math.floor(Math.random() * 90);
-    lobbyState.minigame.towers = [shuffle(TOWER_BLOCKS), [], [], []];
+    startNextTowerRound(lobbyState.minigame);
   }
   if (type === "cubes") {
     const cells = createCubeStructure();
@@ -577,6 +579,141 @@ function shuffle(items) {
     [shuffled[index], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[index]];
   }
   return shuffled;
+}
+
+function evaluateTowerSequence(sequence) {
+  if (!sequence.length || !/^\d+$/.test(sequence[0])) return null;
+  let total = Number(sequence[0]);
+  for (const block of sequence.slice(1)) {
+    const match = /^([+×÷-]?)(\d+)$/.exec(block);
+    if (!match) return null;
+    const value = Number(match[2]);
+    if (match[1] === "×") total *= value;
+    else if (match[1] === "÷") {
+      if (!value || total % value !== 0) return null;
+      total /= value;
+    } else if (match[1] === "-") total -= value;
+    else total += value;
+    if (!Number.isSafeInteger(total)) return null;
+  }
+  return total;
+}
+
+function createSolvableTowerTarget() {
+  const startingBlocks = TOWER_BLOCKS.filter(block => /^\d+$/.test(block));
+  for (let attempt = 0; attempt < 5000; attempt++) {
+    const first = startingBlocks[Math.floor(Math.random() * startingBlocks.length)];
+    const remaining = TOWER_BLOCKS.filter(block => block !== first);
+    const target = evaluateTowerSequence([first, ...shuffle(remaining)]);
+    if (target >= 10 && target <= 99) return target;
+  }
+  return 52;
+}
+
+function startNextTowerRound(game) {
+  clearTimeout(towerBuildTimer);
+  const previousResult = game.lastRoundResult;
+  game.roundNumber = (game.roundNumber || 0) + 1;
+  game.phase = "bidding";
+  game.target = createSolvableTowerTarget();
+  game.towers = [shuffle(TOWER_BLOCKS), [], [], []];
+  game.bids = {};
+  game.builderId = null;
+  game.builderBid = null;
+  game.buildDeadline = null;
+  game.movesUsed = 0;
+  game.towerPoints ||= {};
+  game.lastRoundResult = previousResult || null;
+}
+
+function processTowerBid(player, bid) {
+  const game = lobbyState.minigame;
+  if (!player.connected || game.type !== "tower" || game.phase !== "bidding" || !Number.isInteger(bid) || bid < 1) return "invalid";
+  const currentLowest = Math.min(...Object.values(game.bids), Infinity);
+  const previousBid = game.bids[player.id];
+  if (bid > currentLowest || (bid === currentLowest && !player.equalBid && previousBid !== bid)) return "not-lower";
+  game.bids[player.id] = bid;
+  game.lastRoundResult = null;
+  return "accepted";
+}
+
+function processTowerMove(player, { from, to, count, reverse }) {
+  const game = lobbyState.minigame;
+  if (
+    game.type !== "tower" ||
+    game.phase !== "building" ||
+    game.builderId !== player.id ||
+    Date.now() >= game.buildDeadline ||
+    !Number.isInteger(from) ||
+    !Number.isInteger(to) ||
+    from < 0 ||
+    from >= game.towers.length ||
+    to < 0 ||
+    to >= game.towers.length ||
+    from === to ||
+    !Number.isInteger(count) ||
+    count < 1 ||
+    count > game.towers[from].length ||
+    game.movesUsed >= game.builderBid
+  ) return "invalid";
+
+  const moved = game.towers[from].splice(game.towers[from].length - count, count);
+  if (reverse) moved.reverse();
+  game.towers[to].push(...moved);
+  game.movesUsed++;
+
+  if (game.movesUsed === game.builderBid) finishTowerBuild(player);
+  return "accepted";
+}
+
+function applyScoreChange(player, change) {
+  const current = lobbyState.scores[player.id] || 0;
+  const next = current + change;
+  lobbyState.scores[player.id] = player.noMinus ? Math.max(0, next) : next;
+}
+
+function finishTowerBuild(player) {
+  const game = lobbyState.minigame;
+  if (game.type !== "tower" || game.phase !== "building" || game.builderId !== player.id) return;
+  clearTimeout(towerBuildTimer);
+
+  const nonEmptyTowers = game.towers.filter(tower => tower.length);
+  const finalStack = nonEmptyTowers.length === 1 ? nonEmptyTowers[0] : [];
+  const topToBottom = [...finalStack].reverse();
+  const valid = Date.now() < game.buildDeadline
+    && game.movesUsed === game.builderBid
+    && finalStack.length === TOWER_BLOCKS.length
+    && evaluateTowerSequence(topToBottom) === game.target;
+  const change = valid ? 1 : -1;
+  game.towerPoints[player.id] = (game.towerPoints[player.id] || 0) + change;
+  applyScoreChange(player, change);
+  game.lastRoundResult = valid
+    ? `${player.name} baut den Rechenturm richtig: +1 Punkt.`
+    : `${player.name} schafft den Rechenturm nicht: -1 Punkt.`;
+  lobbyState.eventLog.push({ at: Date.now(), text: game.lastRoundResult });
+
+  if (game.towerPoints[player.id] >= 4) {
+    game.winnerId = player.id;
+    game.phase = "finished";
+    game.resolved = true;
+  } else {
+    startNextTowerRound(game);
+  }
+  saveHostState();
+  broadcastState();
+  renderGame();
+}
+
+function scheduleTowerBuildTimeout() {
+  const game = lobbyState?.minigame;
+  if (!isHost || game?.type !== "tower" || game.phase !== "building" || !game.builderId) return;
+  clearTimeout(towerBuildTimer);
+  towerBuildTimer = setTimeout(() => {
+    const currentGame = lobbyState?.minigame;
+    if (currentGame?.type !== "tower" || currentGame.phase !== "building") return;
+    const builder = lobbyState.players.find(item => item.id === currentGame.builderId);
+    if (builder) finishTowerBuild(builder);
+  }, Math.max(0, game.buildDeadline - Date.now()));
 }
 
 function schedulePokerMemoryPhase() {
@@ -703,8 +840,16 @@ function processCubeAnswer(player, answer) {
 
   if (answer === lobbyState.cubeCount) {
     game.ranks.push(player.id);
+    player.cubeRank = game.ranks.length;
     const connectedCount = lobbyState.players.filter(item => item.connected).length;
-    if (connectedCount > 1 && game.ranks.length >= connectedCount - 1) game.resolved = true;
+    if (connectedCount > 0 && game.ranks.length >= connectedCount - 1) {
+      const lastPlayer = lobbyState.players.find(item => item.connected && !game.ranks.includes(item.id));
+      if (lastPlayer) {
+        game.ranks.push(lastPlayer.id);
+        lastPlayer.cubeRank = game.ranks.length;
+      }
+      game.resolved = true;
+    }
     return "correct";
   }
 
@@ -847,6 +992,30 @@ function processRectangleAnswer(player, answer) {
 function handleHostMessage(connection, data) {
   if (!data || typeof data !== "object") return;
 
+  if (data.type === "MOVE_TOWER" || data.type === "FINISH_TOWER") {
+    if (lobbyState.phase !== "MINIGAME_TOWER" || lobbyState.minigame?.resolved) return;
+    const player = lobbyState.players.find(item => item.id === connection.playerId);
+    if (!player) return;
+    if (data.type === "MOVE_TOWER") {
+      const result = processTowerMove(player, data);
+      if (result !== "accepted") {
+        send(connection, { type: "MINIGAME_FEEDBACK", message: "Dieser Zug ist ungültig oder du bist nicht an der Reihe.", status: "error" });
+        return;
+      }
+    } else {
+      if (lobbyState.minigame.phase !== "building" || lobbyState.minigame.builderId !== player.id) {
+        send(connection, { type: "MINIGAME_FEEDBACK", message: "Du darfst diesen Turm nicht auflösen.", status: "error" });
+        return;
+      }
+      finishTowerBuild(player);
+      return;
+    }
+    saveHostState();
+    broadcastState();
+    renderGame();
+    return;
+  }
+
   if (data.type === "BUZZ_RECTANGLES") {
     if (
       !["MINIGAME_RECTANGLES", "MINIGAME_RECTANGLE_BONUS"].includes(lobbyState.phase) ||
@@ -886,8 +1055,13 @@ function handleHostMessage(connection, data) {
     }
 
     if (game.type === "tower") {
-      const bid = Number(data.answer);
-      if (Number.isInteger(bid) && bid > 0) game.bids[player.id] = bid;
+      const result = processTowerBid(player, Number(data.answer));
+      if (result !== "accepted") {
+        feedback = result === "not-lower"
+          ? "Dein Gebot muss niedriger sein; nur mit „Gleiches Gebot“ ist ein Gleichstand erlaubt."
+          : "Bitte gib eine gültige positive Zugzahl ab.";
+        feedbackType = "error";
+      }
     }
 
     if (game.type === "poker") {
@@ -1026,6 +1200,8 @@ function renderCubeStructure(container, cells) {
 }
 
 function renderMinigame() {
+  if (timerHandle) clearInterval(timerHandle);
+  timerHandle = null;
   const game = lobbyState.minigame;
   elements.choiceCard.hidden = false;
   elements.gameConnectionStatus.textContent = game.resolved ? "Minispiel beendet" : "Minispiel aktiv";
@@ -1145,7 +1321,17 @@ function renderMinigame() {
   } else if (game.type === "tower") {
     elements.gamePhaseLabel.textContent = "Minispiel 3";
     elements.gameTitle.textContent = "Rechenturm";
-    elements.choiceDescription.textContent = `Zielzahl: ${game.target}. Vier Türme stehen für euren Umbau bereit. Nennt eure benötigte Zugzahl.`;
+    const playerId = currentPlayerId();
+    const builder = lobbyState.players.find(player => player.id === game.builderId);
+    elements.choiceDescription.textContent = game.phase === "building"
+      ? `${builder?.name || "Der Gewinner"} baut den Turm. Zielzahl: ${game.target}.`
+      : game.resolved
+        ? `${lobbyState.players.find(player => player.id === game.winnerId)?.name || "Ein Spieler"} erreicht vier Rechenturm-Punkte.`
+        : `Zielzahl: ${game.target}. Nennt eure benötigte Zugzahl. Der niedrigste gültige Bieter baut.`;
+    const progress = document.createElement("p");
+    progress.className = "target-sum";
+    progress.textContent = `Runde ${game.roundNumber} · Deine Rechenturm-Punkte: ${game.towerPoints?.[playerId] || 0}/4`;
+    elements.choiceOptions.append(progress);
     const board = document.createElement("div");
     board.className = "tower-board";
     for (const [index, tower] of (game.towers || [[], [], [], []]).entries()) {
@@ -1170,19 +1356,88 @@ function renderMinigame() {
       area.append(heading, stack);
       board.append(area);
     }
-    const form = document.createElement("div");
-    form.className = "join-row";
-    const input = document.createElement("input");
-    input.type = "number";
-    input.min = "1";
-    input.placeholder = "Zugzahl";
-    input.id = "tower-bid";
-    const submit = document.createElement("button");
-    submit.textContent = "Gebot senden";
-    submit.onclick = () => submitMinigameAnswer(input.value);
-    form.append(input, submit);
-    elements.choiceOptions.append(board, form);
-    elements.submissionCount.textContent = `${Object.keys(game.bids).length} Gebote`;
+    elements.choiceOptions.append(board);
+    if (game.phase === "bidding" && !game.resolved) {
+      const form = document.createElement("div");
+      form.className = "tower-bid-form";
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "1";
+      input.step = "1";
+      input.placeholder = "Zugzahl";
+      input.id = "tower-bid";
+      const submit = document.createElement("button");
+      submit.textContent = "Gebot senden";
+      submit.onclick = () => submitMinigameAnswer(input.value);
+      form.append(input, submit);
+      elements.choiceOptions.append(form);
+      elements.submissionCount.textContent = `${Object.keys(game.bids).length} Gebote`;
+    } else if (game.phase === "building" && !game.resolved) {
+      const moveCount = document.createElement("p");
+      moveCount.className = "tower-move-count";
+      moveCount.textContent = `Zug ${game.movesUsed} von ${game.builderBid} · verbleibend ${formatRemaining(game.buildDeadline)}`;
+      elements.choiceOptions.append(moveCount);
+      elements.submissionCount.textContent = `Zug ${game.movesUsed}/${game.builderBid}`;
+      elements.choiceTimer.textContent = formatRemaining(game.buildDeadline);
+      if (playerId === game.builderId) {
+        const form = document.createElement("div");
+        form.className = "tower-move-form";
+        const source = document.createElement("select");
+        source.id = "tower-move-source";
+        const destination = document.createElement("select");
+        destination.id = "tower-move-destination";
+        for (let index = 0; index < game.towers.length; index++) {
+          const sourceOption = document.createElement("option");
+          sourceOption.value = String(index);
+          sourceOption.textContent = `Von Turm ${index + 1} (${game.towers[index].length} Blöcke)`;
+          sourceOption.disabled = !game.towers[index].length;
+          source.append(sourceOption);
+          const destinationOption = document.createElement("option");
+          destinationOption.value = String(index);
+          destinationOption.textContent = `Auf Turm ${index + 1}`;
+          destination.append(destinationOption);
+        }
+        const count = document.createElement("input");
+        count.type = "number";
+        count.id = "tower-move-count";
+        count.min = "1";
+        count.value = "1";
+        count.placeholder = "Blöcke von oben";
+        const reverseLabel = document.createElement("label");
+        reverseLabel.className = "tower-reverse";
+        const reverse = document.createElement("input");
+        reverse.type = "checkbox";
+        reverse.id = "tower-move-reverse";
+        reverseLabel.append(reverse, document.createTextNode(" Stapel umdrehen"));
+        const move = document.createElement("button");
+        move.textContent = "Zug ausführen";
+        move.onclick = () => submitTowerMove(
+          Number(source.value),
+          Number(destination.value),
+          Number(count.value),
+          reverse.checked
+        );
+        const updateMoveOptions = () => {
+          for (const option of destination.options) {
+            option.disabled = option.value === source.value;
+          }
+          const firstAvailable = [...destination.options].find(option => !option.disabled);
+          if (firstAvailable) destination.value = firstAvailable.value;
+          count.max = String(game.towers[Number(source.value)]?.length || 1);
+        };
+        source.addEventListener("change", updateMoveOptions);
+        updateMoveOptions();
+        const finish = document.createElement("button");
+        finish.className = "secondary";
+        finish.textContent = "Bau abschließen";
+        finish.onclick = () => submitTowerFinish();
+        form.append(source, destination, count, reverseLabel, move, finish);
+        elements.choiceOptions.append(form);
+      }
+    } else {
+      elements.submissionCount.textContent = `${Object.values(game.towerPoints || {}).filter(points => points >= 4).length} Gewinner`;
+    }
+    setStatus(elements.gameStatus, game.lastRoundResult || "");
   } else if (game.type === "poker") {
     elements.gamePhaseLabel.textContent = "Minispiel 4";
     elements.gameTitle.textContent = "Memory Poker";
@@ -1239,8 +1494,22 @@ function renderMinigame() {
 
   elements.resolveChoice.textContent = game.resolved
     ? nextFlowLabel()
-    : "Minispiel auflösen";
-  elements.resolveChoice.disabled = game.type === "rectangleBonus" && !game.resolved && !game.roundWinnerId;
+    : game.type === "tower"
+      ? game.phase === "bidding" ? "Gebote auflösen" : "Bauphase läuft"
+      : "Minispiel auflösen";
+  elements.resolveChoice.disabled = game.type === "tower"
+    ? !game.resolved && game.phase !== "bidding"
+    : game.type === "rectangleBonus" && !game.resolved && !game.roundWinnerId;
+  const activeDeadline = game.type === "tower" && game.phase === "building"
+    ? game.buildDeadline
+    : game.type === "poker" && game.cardsRevealed
+      ? game.memoryDeadline
+      : null;
+  if (activeDeadline) {
+    timerHandle = setInterval(() => {
+      elements.choiceTimer.textContent = formatRemaining(activeDeadline);
+    }, 250);
+  }
   renderScoreboard();
 }
 
@@ -1284,8 +1553,16 @@ function submitMinigameAnswer(answer) {
     if (!hostPlayer) return;
     const game = lobbyState.minigame;
     if (game.type === "tower") {
-      const bid = Number(answer);
-      if (Number.isInteger(bid) && bid > 0) game.bids[hostPlayer.id] = bid;
+      const result = processTowerBid(hostPlayer, Number(answer));
+      setStatus(
+        elements.gameStatus,
+        result === "accepted"
+          ? "Gebot gespeichert."
+          : result === "not-lower"
+            ? "Dein Gebot muss niedriger sein; nur mit „Gleiches Gebot“ ist ein Gleichstand erlaubt."
+            : "Bitte gib eine gültige positive Zugzahl ab.",
+        result === "accepted" ? "success" : "error"
+      );
     } else if (game.type === "rectangles" || game.type === "rectangleBonus") {
       const result = processRectangleAnswer(hostPlayer, Number(answer));
       setStatus(
@@ -1340,10 +1617,70 @@ function submitPokerPositions(positions) {
   renderMinigame();
 }
 
+function submitTowerMove(from, to, count, reverse) {
+  if (lobbyState?.phase !== "MINIGAME_TOWER") return;
+  const move = { from, to, count, reverse };
+  if (isHost) {
+    const player = lobbyState.players.find(item => item.host);
+    if (!player) return;
+    const result = processTowerMove(player, move);
+    if (result !== "accepted") {
+      setStatus(elements.gameStatus, "Dieser Zug ist ungültig oder du bist nicht an der Reihe.", "error");
+      return;
+    }
+    saveHostState();
+    broadcastState();
+    renderGame();
+  } else if (hostConnection) {
+    send(hostConnection, { type: "MOVE_TOWER", ...move });
+  }
+}
+
+function submitTowerFinish() {
+  if (lobbyState?.phase !== "MINIGAME_TOWER") return;
+  if (isHost) {
+    const player = lobbyState.players.find(item => item.host);
+    if (player) finishTowerBuild(player);
+  } else if (hostConnection) {
+    send(hostConnection, { type: "FINISH_TOWER" });
+  }
+}
+
 function resolveMinigame() {
   const game = lobbyState?.minigame;
   if (!game) return;
   if (game.type === "poker") clearTimeout(pokerMemoryTimer);
+
+  if (game.type === "tower") {
+    if (game.phase !== "bidding") return;
+    const entries = Object.entries(game.bids)
+      .filter(([id]) => lobbyState.players.some(player => player.id === id && player.connected))
+      .map(([id, bid]) => ({ id, bid }));
+    if (!entries.length) {
+      setStatus(elements.gameStatus, "Es gibt noch kein gültiges Gebot.", "error");
+      return;
+    }
+    entries.sort((a, b) => {
+      const playerA = lobbyState.players.find(player => player.id === a.id);
+      const playerB = lobbyState.players.find(player => player.id === b.id);
+      return a.bid - b.bid
+        || (playerA?.cubeRank || Infinity) - (playerB?.cubeRank || Infinity)
+        || lobbyState.players.findIndex(player => player.id === a.id)
+          - lobbyState.players.findIndex(player => player.id === b.id);
+    });
+    const winner = entries[0];
+    game.phase = "building";
+    game.builderId = winner.id;
+    game.builderBid = winner.bid;
+    game.movesUsed = 0;
+    game.buildDeadline = Date.now() + TOWER_BUILD_DURATION;
+    game.lastRoundResult = `${lobbyState.players.find(player => player.id === winner.id)?.name || "Spieler"} baut mit ${winner.bid} Zügen.`;
+    scheduleTowerBuildTimeout();
+    saveHostState();
+    broadcastState();
+    renderGame();
+    return;
+  }
 
   lobbyState.scores ||= {};
   lobbyState.eventLog ||= [];
@@ -1365,16 +1702,10 @@ function resolveMinigame() {
     }
   }
 
-  if (game.type === "tower") {
-    const entries = Object.entries(game.bids).map(([id, bid]) => ({ id, bid }));
-    entries.sort((a, b) => a.bid - b.bid);
-    const lowest = entries[0];
-    if (lowest) {
-      const player = lobbyState.players.find(item => item.id === lowest.id);
-      if (player) {
-        lobbyState.scores[lowest.id] ||= 0;
-        lobbyState.scores[lowest.id] += 1;
-      }
+  if (game.type === "cubes") {
+    for (const player of lobbyState.players.filter(item => item.connected && !game.ranks.includes(item.id))) {
+      game.ranks.push(player.id);
+      player.cubeRank = game.ranks.length;
     }
   }
 
@@ -1560,6 +1891,13 @@ function createRoom(codeOverride = null) {
         lobbyState.minigame.roundNumber ||= 0;
         if (!lobbyState.minigame.puzzle) startNextRectangleRound(lobbyState.minigame);
       }
+      if (lobbyState.minigame?.type === "tower") {
+        lobbyState.minigame.towerPoints ||= {};
+        lobbyState.minigame.bids ||= {};
+        lobbyState.minigame.towers ||= [shuffle(TOWER_BLOCKS), [], [], []];
+        lobbyState.minigame.roundNumber ||= 1;
+        lobbyState.minigame.phase ||= lobbyState.minigame.resolved ? "finished" : "bidding";
+      }
 
       elements.connectionStatus.textContent = "Verbunden";
       if (lobbyState.phase?.startsWith("CHOICE_")) {
@@ -1590,6 +1928,9 @@ function createRoom(codeOverride = null) {
         !lobbyState.minigame.resolved
       ) {
         scheduleRectangleBonusResolution();
+      }
+      if (lobbyState.phase === "MINIGAME_TOWER" && lobbyState.minigame?.phase === "building") {
+        scheduleTowerBuildTimeout();
       }
       if (lobbyState.phase === "MINIGAME_POKER" && lobbyState.minigame?.cardsRevealed) {
         schedulePokerMemoryPhase();
@@ -1715,6 +2056,7 @@ function handleClientMessage(data) {
 
 function leaveRoom() {
   clearTimeout(pokerMemoryTimer);
+  clearTimeout(towerBuildTimer);
   if (hostConnection) hostConnection.close();
   if (peer) peer.destroy();
   localStorage.removeItem(`${STORAGE_PREFIX}host-room`);

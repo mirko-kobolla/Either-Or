@@ -47,7 +47,7 @@ Nachdem alle 10 Entscheidungen und 4 Minispiele durchgespielt sind, entscheidet 
 * **Wertung:** 3er-Teams teilen sich **+7 Punkte** (Verteilung folgt in Entscheidung 3) oder verlieren gemeinsam **-4 Punkte**. Einzelspieler erhalten **+7 Punkte** oder verlieren **-3 Punkte**.
 
 ### 3. Rechenturm (Tower of Equations)
-* **Ziel:** Aus vorgegebenen Zahlen- und Rechenzeichen-Blöcken (`+`, `-`, `×`, `÷`) von oben nach unten einen Turm in vorgegebener Höhe stapeln, dessen Gleichung exakt die Zielzahl ergibt.
+* **Ziel:** Aus vorgegebenen Zahlen- und Rechenzeichen-Blöcken (`+`, `-`, `×`, `÷`) von oben nach unten einen Turm in vorgegebener Höhe stapeln, dessen Gleichung exakt die Zielzahl ergibt. Der oberste Block ist die Startzahl; danach werden die Rechenzeichen strikt von oben nach unten angewendet. Unmarkierte Zahlenblöcke unter der Startzahl werden addiert.
 * **Aufbau:** Es gibt vier Türme nebeneinander. Zu Beginn liegen alle gemischten Blöcke als ein Turm auf Platz 1; die drei übrigen Türme sind die Bauplätze.
 * **Ablauf:** Nach Verkündung der Zielzahl überlegen alle, wie viele Züge (1 Zug = 1 Block vom Vorrat nehmen und auf den Turm setzen) sie brauchen.
 * **Bietphase:** Ein Spieler ruft seine benötigte Zugzahl aus. Andere können ihn unterbieten, indem sie eine niedrigere Zugzahl ansagen.

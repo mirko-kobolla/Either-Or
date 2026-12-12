@@ -563,6 +563,41 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   font-weight: 600;
 }
 
+.tower-bid-form,
+.tower-move-form {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 8px;
+}
+
+.tower-bid-form {
+  grid-template-columns: 1fr auto;
+}
+
+.tower-move-form {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.tower-reverse {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tower-reverse input {
+  width: 20px;
+  min-height: 20px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.tower-move-count {
+  grid-column: 1 / -1;
+  margin: 4px 0 0;
+  color: var(--accent);
+  font-weight: 800;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -591,4 +626,6 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .number-grid td { width: 44px; height: 42px; }
   .tower-area { min-height: 150px; padding: 6px; }
   .tower-block { min-height: 24px; font-size: .85rem; }
+  .tower-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tower-move-form { grid-template-columns: 1fr; }
 }
