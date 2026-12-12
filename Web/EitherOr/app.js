@@ -972,7 +972,6 @@ function processPokerBet(player, targetId, amount) {
     amount > score
   ) return false;
   game.bets[player.id] = { targetId, amount, abstained: false };
-  lobbyState.scores[player.id] = score - amount;
   maybeResolvePokerDuel(game);
   return true;
 }
@@ -1009,9 +1008,6 @@ function resolvePokerDuel(game) {
   const comparison = comparePokerHands(challengerHand, opponentHand);
 
   if (comparison === 0) {
-    for (const [id, bet] of Object.entries(game.bets)) {
-      if (!bet.abstained) lobbyState.scores[id] = (lobbyState.scores[id] || 0) + bet.amount;
-    }
     const tieMessage = "Unentschieden: Alle Einsätze werden zurückgegeben, neu gemischt.";
     startPokerMemoryRound(game);
     game.lastRoundResult = tieMessage;
@@ -1020,9 +1016,9 @@ function resolvePokerDuel(game) {
 
   const winnerId = comparison > 0 ? duel.challengerId : duel.opponentId;
   for (const [id, bet] of Object.entries(game.bets)) {
-    if (!bet.abstained && bet.targetId === winnerId) {
-      lobbyState.scores[id] = (lobbyState.scores[id] || 0) + bet.amount * 2;
-    }
+    if (bet.abstained) continue;
+    const change = bet.targetId === winnerId ? bet.amount : -bet.amount;
+    lobbyState.scores[id] = (lobbyState.scores[id] || 0) + change;
   }
 
   const loserId = winnerId === duel.challengerId ? duel.opponentId : duel.challengerId;
