@@ -32,7 +32,7 @@ const DECISION_CONFIG = {
       ["devotion", "Hingabe", "Gewinnende Teams: Kapitän +1, Mitglieder je +3"],
       ["sacrifice", "Opfer", "Verlierende Teams: nur dem Kapitän werden 3 Punkte abgezogen"],
       ["blame", "Vorwurf", "Verlierende Teams: nur den Mitgliedern werden je 2 Punkte abgezogen"],
-      ["challenge", "Herausforderung", "Einzelspieler: Zusatz-Duell um +3 beziehungsweise -3 Punkte"],
+      ["challenge", "Herausforderung", "Einzelspieler: zusätzliche Rechteckrunde mit den anderen Herausforderern; Sieger +3, übrige -3"],
       ["safety", "Sicherheit", "Einzelspieler: Kein Zusatz-Duell"]
     ]
   },
@@ -209,7 +209,7 @@ function getPublicState() {
   let publicMinigame = null;
   if (game) {
     publicMinigame = { ...game };
-    if (game.type === "rectangles" && game.puzzle) {
+    if ((game.type === "rectangles" || game.type === "rectangleBonus") && game.puzzle) {
       const publicPuzzle = { ...game.puzzle };
       delete publicPuzzle.answer;
       publicMinigame.puzzle = publicPuzzle;
@@ -310,6 +310,9 @@ function startDecision(number) {
 }
 
 function currentFlowIndex() {
+  if (lobbyState.phase === "MINIGAME_RECTANGLE_BONUS") {
+    return GAME_FLOW.findIndex(stage => stage.kind === "decision" && stage.number === 3);
+  }
   if (lobbyState.phase?.startsWith("CHOICE_")) {
     const number = Number(lobbyState.phase.slice("CHOICE_".length));
     return GAME_FLOW.findIndex(stage => stage.kind === "decision" && stage.number === number);
@@ -324,6 +327,71 @@ function currentFlowIndex() {
 function nextFlowStage() {
   const index = currentFlowIndex();
   return index < 0 ? null : GAME_FLOW[index + 1] || null;
+}
+
+function decisionOptionsForPlayer(player) {
+  const number = lobbyState?.decision?.number;
+  const options = DECISION_CONFIG[number]?.options || [];
+  if (number !== 3 || !player) return options;
+
+  const team = lobbyState.teams?.find(item => item.memberIds.includes(player.id));
+  if (!team) return options.filter(([choice]) => choice === "challenge" || choice === "safety");
+
+  const winning = team.memberIds.some(id => (lobbyState.minigame?.wins?.[id] || 0) >= 2);
+  const teamChoices = winning ? ["egoism", "devotion"] : ["sacrifice", "blame"];
+  return options.filter(([choice]) => teamChoices.includes(choice));
+}
+
+function majorityChoice(players, firstChoice, secondChoice) {
+  const firstVotes = players.filter(player => player.choice === firstChoice).length;
+  const secondVotes = players.filter(player => player.choice === secondChoice).length;
+  if (firstVotes === secondVotes) return null;
+  return firstVotes > secondVotes ? firstChoice : secondChoice;
+}
+
+function resolveDecisionThree() {
+  const game = lobbyState.minigame;
+  const teams = lobbyState.teams || [];
+  const teamMemberIds = new Set(teams.flatMap(team => team.memberIds));
+
+  for (const team of teams) {
+    const members = lobbyState.players.filter(player => team.memberIds.includes(player.id));
+    const winning = team.memberIds.some(id => (game?.wins?.[id] || 0) >= 2);
+    if (winning) {
+      const choice = majorityChoice(members, "egoism", "devotion");
+      if (choice === "egoism") {
+        for (const member of members) {
+          lobbyState.scores[member.id] = (lobbyState.scores[member.id] || 0)
+            + (member.id === team.captainId ? 5 : 1);
+        }
+      } else if (choice === "devotion") {
+        for (const member of members) {
+          lobbyState.scores[member.id] = (lobbyState.scores[member.id] || 0)
+            + (member.id === team.captainId ? 1 : 3);
+        }
+      }
+    } else {
+      const choice = majorityChoice(members, "sacrifice", "blame");
+      if (choice === "sacrifice" && team.captainId) {
+        lobbyState.scores[team.captainId] = (lobbyState.scores[team.captainId] || 0) - 3;
+      } else if (choice === "blame") {
+        for (const member of members) {
+          if (member.id !== team.captainId) {
+            lobbyState.scores[member.id] = (lobbyState.scores[member.id] || 0) - 2;
+          }
+        }
+      }
+    }
+  }
+
+  const challengers = lobbyState.players.filter(player =>
+    !teamMemberIds.has(player.id) && player.choice === "challenge"
+  );
+  if (challengers.length === 1) {
+    const winnerId = challengers[0].id;
+    lobbyState.scores[winnerId] = (lobbyState.scores[winnerId] || 0) + 3;
+  }
+  return challengers.map(player => player.id);
 }
 
 function nextFlowLabel() {
@@ -356,6 +424,7 @@ function resolveDecision() {
   if (!number || lobbyState.decision.resolved) return;
 
   const counts = {};
+  let challengePlayerIds = [];
   lobbyState.scores ||= {};
   lobbyState.eventLog ||= [];
 
@@ -390,6 +459,8 @@ function resolveDecision() {
         });
       }
     }
+  } else if (number === 3) {
+    challengePlayerIds = resolveDecisionThree();
   } else if (number === 4) {
     if ((counts.common || 0) >= 13) {
       lobbyState.prizeMission = {
@@ -430,6 +501,10 @@ function resolveDecision() {
   });
   saveHostState();
   broadcastState();
+  if (number === 3 && challengePlayerIds.length > 1) {
+    startRectangleBonusRound(challengePlayerIds);
+    return;
+  }
   showGame();
 }
 
@@ -685,8 +760,52 @@ function scheduleNextRectangleRound() {
   }, Math.max(0, game.nextRoundAt - Date.now()));
 }
 
+function startRectangleBonusRound(playerIds) {
+  const game = {
+    type: "rectangleBonus",
+    resolved: false,
+    puzzle: createRectanglePuzzle(),
+    roundNumber: 1,
+    wins: {},
+    ranks: [],
+    roundWinnerId: null,
+    roundLockedPlayers: {},
+    buzzedBy: null,
+    bonusPlayerIds: playerIds,
+    nextRoundAt: null
+  };
+  lobbyState.phase = "MINIGAME_RECTANGLE_BONUS";
+  lobbyState.minigame = game;
+  lobbyState.eventLog.push({
+    at: Date.now(),
+    text: "Die Herausforderer spielen eine zusätzliche Rechteckrunde."
+  });
+  saveHostState();
+  broadcastState();
+  showGame();
+}
+
+function scheduleRectangleBonusResolution() {
+  const game = lobbyState?.minigame;
+  if (!isHost || game?.type !== "rectangleBonus" || !game.roundWinnerId || rectangleRoundTimer) return;
+  game.nextRoundAt ||= Date.now() + 1800;
+  const winnerId = game.roundWinnerId;
+  saveHostState();
+  rectangleRoundTimer = setTimeout(() => {
+    rectangleRoundTimer = null;
+    if (
+      lobbyState?.phase !== "MINIGAME_RECTANGLE_BONUS" ||
+      lobbyState.minigame?.type !== "rectangleBonus" ||
+      lobbyState.minigame.roundWinnerId !== winnerId ||
+      lobbyState.minigame.resolved
+    ) return;
+    resolveMinigame();
+  }, Math.max(0, game.nextRoundAt - Date.now()));
+}
+
 function processRectangleBuzz(player) {
   const game = lobbyState.minigame;
+  if (game.type === "rectangleBonus" && !game.bonusPlayerIds.includes(player.id)) return;
   if (game.roundWinnerId || game.roundLockedPlayers[player.id] || (game.wins[player.id] || 0) >= 2) return;
   if (lobbyState.rectangleMode !== "buzzer" || game.buzzedBy) return;
   game.buzzedBy = player.id;
@@ -697,6 +816,7 @@ function processRectangleBuzz(player) {
 
 function processRectangleAnswer(player, answer) {
   const game = lobbyState.minigame;
+  if (game.type === "rectangleBonus" && !game.bonusPlayerIds.includes(player.id)) return "invalid";
   if (
     game.roundWinnerId ||
     game.roundLockedPlayers[player.id] ||
@@ -706,6 +826,11 @@ function processRectangleAnswer(player, answer) {
   if (lobbyState.rectangleMode === "buzzer" && game.buzzedBy !== player.id) return "not-buzzed";
   if (answer === game.puzzle.answer) {
     game.roundWinnerId = player.id;
+    if (game.type === "rectangleBonus") {
+      game.lastRoundResult = `${player.name} gewinnt die Herausforderungsrunde.`;
+      scheduleRectangleBonusResolution();
+      return "correct";
+    }
     game.wins[player.id] = (game.wins[player.id] || 0) + 1;
     if (game.wins[player.id] >= 2 && !game.ranks.includes(player.id)) game.ranks.push(player.id);
     const winner = lobbyState.players.find(item => item.id === player.id);
@@ -723,7 +848,10 @@ function handleHostMessage(connection, data) {
   if (!data || typeof data !== "object") return;
 
   if (data.type === "BUZZ_RECTANGLES") {
-    if (lobbyState.phase !== "MINIGAME_RECTANGLES" || lobbyState.minigame?.resolved) return;
+    if (
+      !["MINIGAME_RECTANGLES", "MINIGAME_RECTANGLE_BONUS"].includes(lobbyState.phase) ||
+      lobbyState.minigame?.resolved
+    ) return;
     const player = lobbyState.players.find(item => item.id === connection.playerId);
     if (!player) return;
     processRectangleBuzz(player);
@@ -748,7 +876,7 @@ function handleHostMessage(connection, data) {
       }
     }
 
-    if (game.type === "rectangles") {
+    if (game.type === "rectangles" || game.type === "rectangleBonus") {
       const result = processRectangleAnswer(player, Number(data.answer));
       if (result === "correct") feedback = game.lastRoundResult;
       if (result === "incorrect") {
@@ -780,13 +908,12 @@ function handleHostMessage(connection, data) {
   if (data.type === "SUBMIT_DECISION") {
     if (!lobbyState.phase?.startsWith("CHOICE_") || lobbyState.decision?.resolved) return;
     const number = lobbyState.decision.number;
-    const allowed = DECISION_CONFIG[number]?.options.map(option => option[0]) || [];
-    if (!allowed.includes(data.choice)) return;
+    const player = lobbyState.players.find(item => item.id === connection.playerId);
+    if (!decisionOptionsForPlayer(player).some(([choice]) => choice === data.choice)) return;
     if (lobbyState.decision.deadline && Date.now() > lobbyState.decision.deadline) {
       send(connection, { type: "ERROR", code: "CHOICE_CLOSED", message: "Die Abgabefrist ist abgelaufen." });
       return;
     }
-    const player = lobbyState.players.find(item => item.id === connection.playerId);
     if (!player) return;
     player.choice = data.choice;
     saveHostState();
@@ -949,9 +1076,11 @@ function renderMinigame() {
             ? "Deine erste Fehlantwort war ohne Sperre."
           : ""
     );
-  } else if (game.type === "rectangles") {
+  } else if (game.type === "rectangles" || game.type === "rectangleBonus") {
     elements.gamePhaseLabel.textContent = "Minispiel 2";
-    elements.gameTitle.textContent = "Count the Rectangles";
+    elements.gameTitle.textContent = game.type === "rectangleBonus"
+      ? "Zusatzrunde: Count the Rectangles"
+      : "Count the Rectangles";
     elements.choiceDescription.textContent = `Wie viele zusammenhängende Rechtecke ergeben die Zielsumme ${game.puzzle.target}?`;
     const grid = document.createElement("div");
     grid.className = "number-grid-wrap";
@@ -983,8 +1112,9 @@ function renderMinigame() {
     submit.onclick = () => submitMinigameAnswer(input.value);
     const playerId = currentPlayerId();
     const locked = Boolean(game.roundLockedPlayers[playerId]);
-    const completed = (game.wins[playerId] || 0) >= 2;
-    const canAnswer = !game.resolved && !game.roundWinnerId && !locked && !completed;
+    const completed = game.type === "rectangles" && (game.wins[playerId] || 0) >= 2;
+    const eligible = game.type !== "rectangleBonus" || game.bonusPlayerIds.includes(playerId);
+    const canAnswer = eligible && !game.resolved && !game.roundWinnerId && !locked && !completed;
     const buzz = document.createElement("button");
     buzz.type = "button";
     buzz.className = "secondary";
@@ -1000,10 +1130,12 @@ function renderMinigame() {
     const roundWinner = lobbyState.players.find(player => player.id === game.roundWinnerId);
     elements.submissionCount.textContent = game.roundWinnerId
       ? `Runde ${game.roundNumber} · Gewinner: ${roundWinner?.name || "Spieler"}`
-      : `Runde ${game.roundNumber} · läuft`;
+      : game.type === "rectangleBonus"
+        ? `${game.bonusPlayerIds.length} Herausforderer · Runde läuft`
+        : `Runde ${game.roundNumber} · läuft`;
     const status = game.lastRoundResult
       || (game.roundWinnerId
-        ? "Das nächste Raster erscheint gleich."
+        ? game.type === "rectangleBonus" ? "Die Herausforderungsrunde wird gewertet." : "Das nächste Raster erscheint gleich."
         : locked
           ? "Falsche Antwort: Für diese Runde gesperrt."
           : completed
@@ -1108,7 +1240,7 @@ function renderMinigame() {
   elements.resolveChoice.textContent = game.resolved
     ? nextFlowLabel()
     : "Minispiel auflösen";
-  elements.resolveChoice.disabled = false;
+  elements.resolveChoice.disabled = game.type === "rectangleBonus" && !game.resolved && !game.roundWinnerId;
   renderScoreboard();
 }
 
@@ -1154,7 +1286,7 @@ function submitMinigameAnswer(answer) {
     if (game.type === "tower") {
       const bid = Number(answer);
       if (Number.isInteger(bid) && bid > 0) game.bids[hostPlayer.id] = bid;
-    } else if (game.type === "rectangles") {
+    } else if (game.type === "rectangles" || game.type === "rectangleBonus") {
       const result = processRectangleAnswer(hostPlayer, Number(answer));
       setStatus(
         elements.gameStatus,
@@ -1184,7 +1316,7 @@ function submitMinigameAnswer(answer) {
 }
 
 function submitRectangleBuzz() {
-  if (lobbyState?.phase !== "MINIGAME_RECTANGLES") return;
+  if (!["MINIGAME_RECTANGLES", "MINIGAME_RECTANGLE_BONUS"].includes(lobbyState?.phase)) return;
   if (isHost) {
     const player = lobbyState.players.find(item => item.host);
     if (!player) return;
@@ -1217,20 +1349,19 @@ function resolveMinigame() {
   lobbyState.eventLog ||= [];
 
   if (game.type === "rectangles") {
-    for (const team of lobbyState.teams || []) {
-      const winning = team.memberIds.some(id => (game.wins[id] || 0) >= 2);
-      for (const id of team.memberIds) {
-        lobbyState.scores[id] ||= 0;
-        if (winning) lobbyState.scores[id] += 7 / 3;
-        else lobbyState.scores[id] -= 4 / 3;
-      }
-    }
     for (const player of lobbyState.players) {
-      lobbyState.scores[player.id] ||= 0;
       if (!lobbyState.teams?.some(team => team.memberIds.includes(player.id))) {
+        lobbyState.scores[player.id] ||= 0;
         if ((game.wins[player.id] || 0) >= 2) lobbyState.scores[player.id] += 7;
         else lobbyState.scores[player.id] -= 3;
       }
+    }
+  }
+
+  if (game.type === "rectangleBonus") {
+    for (const id of game.bonusPlayerIds) {
+      lobbyState.scores[id] ||= 0;
+      lobbyState.scores[id] += game.roundWinnerId === id ? 3 : -3;
     }
   }
 
@@ -1287,7 +1418,8 @@ function renderGame() {
   elements.submissionCount.textContent = `${submissionCount} / ${connectedCount}`;
 
   elements.choiceOptions.replaceChildren();
-  for (const [choice, title, detail] of config?.options || []) {
+  const player = lobbyState.players.find(item => item.id === currentPlayerId());
+  for (const [choice, title, detail] of decisionOptionsForPlayer(player)) {
     const button = document.createElement("button");
     button.className = "choice-option";
     button.dataset.choice = choice;
@@ -1450,6 +1582,14 @@ function createRoom(codeOverride = null) {
         !lobbyState.minigame.resolved
       ) {
         scheduleNextRectangleRound();
+      }
+      if (
+        lobbyState.phase === "MINIGAME_RECTANGLE_BONUS" &&
+        lobbyState.minigame?.roundWinnerId &&
+        lobbyState.minigame.nextRoundAt &&
+        !lobbyState.minigame.resolved
+      ) {
+        scheduleRectangleBonusResolution();
       }
       if (lobbyState.phase === "MINIGAME_POKER" && lobbyState.minigame?.cardsRevealed) {
         schedulePokerMemoryPhase();
@@ -1623,6 +1763,7 @@ elements.choiceOptions.addEventListener("click", event => {
   if (isHost) {
     const hostPlayer = lobbyState.players.find(player => player.host);
     if (!hostPlayer) return;
+    if (!decisionOptionsForPlayer(hostPlayer).some(([option]) => option === choice)) return;
     hostPlayer.choice = choice;
     ownChoice = choice;
     saveHostState();

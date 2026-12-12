@@ -87,7 +87,7 @@ Zusätzlich wird vor dem Spiel der Antwortmodus festgelegt:
   * *Opfer:* Nur dem Team-Kapitän werden **3 Punkte** abgezogen.
   * *Vorwurf:* Nur den beiden Mitgliedern werden je **2 Punkte** abgezogen.
 * **3-3 (Für Einzelspieler):**
-  * *Herausforderung:* Ein Zusatz-Duell spielen (Sieger gewinnt **+3 Punkte**, Verlierer verliert **3 Punkte**).
+  * *Herausforderung:* Die Einzelspieler, die diese Option wählen, spielen eine zusätzliche Rechteckrunde. Der Sieger gewinnt **+3 Punkte**, die übrigen Herausforderer verlieren **3 Punkte**.
   * *Sicherheit:* Nicht antreten.
 
 ### Nach Minispiel 2
