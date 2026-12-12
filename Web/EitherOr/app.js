@@ -64,6 +64,20 @@ const DECISION_CONFIG = {
   }
 };
 
+const GAME_FLOW = [
+  { kind: "decision", number: 1 },
+  { kind: "minigame", type: "cubes" },
+  { kind: "decision", number: 2 },
+  { kind: "minigame", type: "rectangles" },
+  { kind: "decision", number: 3 },
+  { kind: "decision", number: 4 },
+  { kind: "decision", number: 5 },
+  { kind: "minigame", type: "tower" },
+  { kind: "decision", number: 6 },
+  { kind: "decision", number: 7 },
+  { kind: "minigame", type: "poker" }
+];
+
 const elements = {
   entryPanel: document.querySelector("#entry-panel"),
   lobbyPanel: document.querySelector("#lobby-panel"),
@@ -258,43 +272,6 @@ function markDisconnected(playerId) {
   renderLobby();
 }
 
-function resolveChoiceOne() {
-  let confidentCount = 0;
-  let cautiousCount = 0;
-
-  lobbyState.scores ||= {};
-  lobbyState.eventLog ||= [];
-
-  for (const player of lobbyState.players) {
-    lobbyState.scores[player.id] ||= 0;
-    if (player.choice === "confident") {
-      confidentCount++;
-      lobbyState.scores[player.id] += 2;
-      player.minigameOneAdvantage = "confident";
-    } else if (player.choice === "cautious") {
-      cautiousCount++;
-      player.minigameOneAdvantage = "cautious";
-      player.cubesFirstErrorImmune = true;
-    } else {
-      player.minigameOneAdvantage = "none";
-    }
-  }
-
-  lobbyState.decision.resolved = true;
-  lobbyState.decision.result = {
-    confidentCount,
-    cautiousCount,
-    text: "Die Entscheidungen sind aufgelöst."
-  };
-  lobbyState.eventLog.push({
-    at: Date.now(),
-    text: `Entscheidung 1: ${confidentCount} Selbstbewusstsein, ${cautiousCount} Vorsicht.`
-  });
-  saveHostState();
-  broadcastState();
-  showGame();
-}
-
 function startDecision(number) {
   if (!DECISION_CONFIG[number] || !lobbyState) return;
   lobbyState.phase = `CHOICE_${number}`;
@@ -315,6 +292,48 @@ function startDecision(number) {
   saveHostState();
   broadcastState();
   showGame();
+}
+
+function currentFlowIndex() {
+  if (lobbyState.phase?.startsWith("CHOICE_")) {
+    const number = Number(lobbyState.phase.slice("CHOICE_".length));
+    return GAME_FLOW.findIndex(stage => stage.kind === "decision" && stage.number === number);
+  }
+  if (lobbyState.phase?.startsWith("MINIGAME_")) {
+    const type = lobbyState.minigame?.type || lobbyState.phase.slice("MINIGAME_".length).toLowerCase();
+    return GAME_FLOW.findIndex(stage => stage.kind === "minigame" && stage.type === type);
+  }
+  return -1;
+}
+
+function nextFlowStage() {
+  const index = currentFlowIndex();
+  return index < 0 ? null : GAME_FLOW[index + 1] || null;
+}
+
+function nextFlowLabel() {
+  const stage = nextFlowStage();
+  if (!stage) return "Rangliste anzeigen";
+  return stage.kind === "decision"
+    ? `Entscheidung ${stage.number} starten`
+    : `Minispiel ${GAME_FLOW.filter(item => item.kind === "minigame").findIndex(item => item.type === stage.type) + 1} starten`;
+}
+
+function advanceGameFlow() {
+  const stage = nextFlowStage();
+  if (!stage) {
+    lobbyState.phase = "FINAL";
+    lobbyState.decision = null;
+    lobbyState.minigame = null;
+    lobbyState.eventLog ||= [];
+    lobbyState.eventLog.push({ at: Date.now(), text: "Das Spiel wurde abgeschlossen." });
+    saveHostState();
+    broadcastState();
+    showGame();
+    return;
+  }
+  if (stage.kind === "decision") startDecision(stage.number);
+  else startMinigame(stage.type);
 }
 
 function resolveDecision() {
@@ -454,12 +473,6 @@ function createPokerDeck() {
 function handleHostMessage(connection, data) {
   if (!data || typeof data !== "object") return;
 
-  if (data.type === "START_MINIGAME") {
-    if (!["cubes", "rectangles", "tower", "poker"].includes(data.game)) return;
-    startMinigame(data.game);
-    return;
-  }
-
   if (data.type === "SUBMIT_MINIGAME") {
     if (!lobbyState.phase?.startsWith("MINIGAME_") || lobbyState.minigame?.resolved) return;
     const player = lobbyState.players.find(item => item.id === connection.playerId);
@@ -510,13 +523,6 @@ function handleHostMessage(connection, data) {
     return;
   }
 
-  if (data.type === "START_DECISION") {
-    if (lobbyState.phase !== "LOBBY") return;
-    const number = Number(data.number);
-    if (number >= 1 && number <= 7) startDecision(number);
-    return;
-  }
-
   if (data.type === "SUBMIT_DECISION") {
     if (!lobbyState.phase?.startsWith("CHOICE_") || lobbyState.decision?.resolved) return;
     const number = lobbyState.decision.number;
@@ -531,70 +537,6 @@ function handleHostMessage(connection, data) {
     player.choice = data.choice;
     saveHostState();
     broadcastState();
-    return;
-  }
-
-  if (data.type === "RESOLVE_DECISION") {
-    if (!lobbyState.phase?.startsWith("CHOICE_") || lobbyState.decision?.resolved) return;
-    resolveDecision();
-    return;
-  }
-
-  if (data.type === "START_CHOICE_1") {
-    if (lobbyState.phase !== "LOBBY") return;
-    lobbyState.phase = "CHOICE_1";
-    lobbyState.decision = {
-      number: 1,
-      title: "Selbstbewusstsein vs. Vorsicht",
-      deadline: Date.now() + 60 * 1000,
-      resolved: false,
-      result: null
-    };
-    lobbyState.scores ||= {};
-    lobbyState.eventLog ||= [];
-    for (const player of lobbyState.players) {
-      player.choice = null;
-      lobbyState.scores[player.id] ||= 0;
-    }
-    lobbyState.eventLog.push({ at: Date.now(), text: "Entscheidung 1 wurde enthüllt." });
-    saveHostState();
-    broadcastState();
-    renderLobby();
-    showGame();
-    return;
-  }
-
-  if (data.type === "CHOICE_1") {
-    if (lobbyState.phase !== "CHOICE_1" || lobbyState.decision?.resolved) return;
-    if (!["confident", "cautious"].includes(data.choice)) return;
-    if (lobbyState.decision.deadline && Date.now() > lobbyState.decision.deadline) {
-      send(connection, { type: "ERROR", code: "CHOICE_CLOSED", message: "Die Abgabefrist ist abgelaufen." });
-      return;
-    }
-    const player = lobbyState.players.find(item => item.id === connection.playerId);
-    if (!player) return;
-    player.choice = data.choice;
-    saveHostState();
-    broadcastState();
-    return;
-  }
-
-  if (data.type === "RESOLVE_CHOICE_1") {
-    if (lobbyState.phase !== "CHOICE_1" || lobbyState.decision?.resolved) return;
-    resolveChoiceOne();
-    return;
-  }
-
-  if (data.type === "RETURN_LOBBY") {
-    lobbyState.phase = "LOBBY";
-    lobbyState.decision = null;
-    lobbyState.eventLog ||= [];
-    lobbyState.eventLog.push({ at: Date.now(), text: "Die Runde wurde zur Lobby zurückgesetzt." });
-    for (const player of lobbyState.players) player.choice = null;
-    saveHostState();
-    broadcastState();
-    renderLobby();
-    showLobby(roomCode);
     return;
   }
 
@@ -767,13 +709,35 @@ function renderMinigame() {
     elements.choiceDescription.textContent = "Das Minispiel wurde beendet.";
   }
 
-  const names = lobbyState.minigame?.ranks || [];
-  const orderedGames = ["cubes", "rectangles", "tower", "poker"];
-  const index = orderedGames.indexOf(game.type);
   elements.resolveChoice.textContent = game.resolved
-    ? (index < orderedGames.length - 1 ? "Nächstes Minispiel" : "Minispiele abgeschlossen")
+    ? nextFlowLabel()
     : "Minispiel auflösen";
-  elements.resolveChoice.disabled = game.resolved && index === orderedGames.length - 1;
+  elements.resolveChoice.disabled = false;
+}
+
+function renderFinal() {
+  const sortedPlayers = [...lobbyState.players].sort((a, b) =>
+    ((lobbyState.scores?.[b.id] ?? 0) - (lobbyState.scores?.[a.id] ?? 0))
+    || a.name.localeCompare(b.name, "de")
+  );
+  elements.choiceCard.hidden = true;
+  elements.gamePhaseLabel.textContent = "Spiel abgeschlossen";
+  elements.gameTitle.textContent = "Finale Rangliste";
+  elements.gameConnectionStatus.textContent = "Final";
+  elements.choiceTimer.textContent = "Beendet";
+  elements.submissionCount.textContent = `${sortedPlayers.length} Spieler`;
+  elements.hostControls.classList.add("hidden");
+  elements.scoreList.replaceChildren();
+  for (const player of sortedPlayers) {
+    const item = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = player.name;
+    const score = document.createElement("strong");
+    score.textContent = `${lobbyState.scores?.[player.id] ?? 0} P`;
+    item.append(name, score);
+    elements.scoreList.append(item);
+  }
+  setStatus(elements.gameStatus, "Alle Spielphasen sind abgeschlossen.");
 }
 
 function submitMinigameAnswer(answer) {
@@ -865,6 +829,10 @@ function resolveMinigame() {
 
 function renderGame() {
   if (!lobbyState) return;
+  if (lobbyState.phase === "FINAL") {
+    renderFinal();
+    return;
+  }
   const decision = lobbyState.decision;
   const resolved = Boolean(decision?.resolved);
   const number = decision?.number || 1;
@@ -910,7 +878,7 @@ function renderGame() {
 
   elements.hostControls.classList.toggle("hidden", !isHost);
   elements.resolveChoice.textContent = resolved
-    ? (number < 7 ? "Nächste Entscheidung" : "Minispiel 1 starten")
+    ? nextFlowLabel()
     : "Entscheidung auflösen";
   elements.resolveChoice.disabled = false;
   elements.choiceTimer.textContent = resolved ? "Beendet" : formatRemaining(decision?.deadline);
@@ -1035,6 +1003,9 @@ function createRoom(codeOverride = null) {
       } else if (lobbyState.phase?.startsWith("MINIGAME_")) {
         showLobby(code);
         showGame();
+      } else if (lobbyState.phase === "FINAL") {
+        showLobby(code);
+        showGame();
       } else {
         showLobby(code);
       }
@@ -1138,6 +1109,8 @@ function handleClientMessage(data) {
       showGame();
     } else if (lobbyState.phase?.startsWith("MINIGAME_")) {
       showGame();
+    } else if (lobbyState.phase === "FINAL") {
+      showGame();
     } else if (lobbyState.phase === "LOBBY") {
       elements.gamePanel.classList.add("hidden");
       elements.lobbyPanel.classList.remove("hidden");
@@ -1217,19 +1190,12 @@ elements.resolveChoice.addEventListener("click", () => {
     if (!game.resolved) {
       resolveMinigame();
     } else {
-      const next = {
-        cubes: "rectangles",
-        rectangles: "tower",
-        tower: "poker"
-      }[game.type];
-      if (next) startMinigame(next);
+      advanceGameFlow();
     }
     return;
   }
   if (lobbyState.decision?.resolved) {
-    const nextNumber = lobbyState.decision.number + 1;
-    if (nextNumber <= 7) startDecision(nextNumber);
-    else startMinigame("cubes");
+    advanceGameFlow();
   } else {
     resolveDecision();
   }

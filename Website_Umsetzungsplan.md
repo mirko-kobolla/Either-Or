@@ -80,6 +80,7 @@ Der Regelstand umfasst sieben Entscheidungen; Entscheidungen 8–10 gibt es nich
 - **Entscheidung 7:** Nominierung gilt ab 12 Stimmen, das Treppen-System ab 13 Stimmen. Bei 24 Spielern können nicht beide Bedingungen gleichzeitig erfüllt sein.
 - **Preisgeld-Mission:** Bei Entscheidung 4 gilt die Schwelle von mindestens 13 aus 24 für Gemeinwohl; bei Erreichen erhalten die Top 5 den festgelegten Gewinn und es wird ein Token of Prize gewonnen.
 - **Entscheidung 6:** Die Option „Ja“ verlängert die Zeit um 20 Sekunden.
+- **Feste Spielreihenfolge:** Entscheidung 1 → Count the Cubes → Entscheidung 2 → Count the Rectangles → Entscheidung 3 → Entscheidung 4 → Entscheidung 5 → Rechenturm → Entscheidung 6 → Entscheidung 7 → Memory Poker → finale Rangliste.
 
 Die nachfolgenden Minispiel-Spezifikationen sind die Grundlage für die Umsetzung. Regeln werden nicht durch abweichende Annahmen ersetzt.
 
