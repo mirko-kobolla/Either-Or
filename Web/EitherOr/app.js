@@ -6,6 +6,64 @@ const peerConfig = {
   debug: 1
 };
 
+const DECISION_CONFIG = {
+  1: {
+    title: "Selbstbewusstsein vs. Vorsicht",
+    options: [
+      ["confident", "Selbstbewusstsein", "+2 Punkte zum Start von Minispiel 1. Bei einem Fehler: Sperre 40 Sekunden"],
+      ["cautious", "Vorsicht", "0 Punkte zum Start. Beim ersten Fehler: keine 20-Sekunden-Sperre"]
+    ]
+  },
+  2: {
+    title: "Team vs. Einzelspieler",
+    options: [
+      ["team-input", "3er-Team + Eingabe", "Als Team spielen und alle Antworten gleichzeitig eingeben"],
+      ["team-buzzer", "3er-Team + Buzzern", "Als Team spielen und per Buzzermodus antworten"],
+      ["single-input", "Einzelspieler + Eingabe", "Allein spielen und alle Antworten gleichzeitig eingeben"],
+      ["single-buzzer", "Einzelspieler + Buzzern", "Allein spielen und per Buzzermodus antworten"]
+    ]
+  },
+  3: {
+    title: "Punkteverteilung",
+    options: [
+      ["egoism", "Egoismus", "Gewinnende Teams: Kapitän +5, Mitglieder je +1"],
+      ["devotion", "Hingabe", "Gewinnende Teams: Kapitän +1, Mitglieder je +3"],
+      ["sacrifice", "Opfer", "Verlierende Teams: nur dem Kapitän werden 3 Punkte abgezogen"],
+      ["blame", "Vorwurf", "Verlierende Teams: nur den Mitgliedern werden je 2 Punkte abgezogen"],
+      ["challenge", "Herausforderung", "Einzelspieler: Zusatz-Duell um +3 beziehungsweise -3 Punkte"],
+      ["safety", "Sicherheit", "Einzelspieler: Kein Zusatz-Duell"]
+    ]
+  },
+  4: {
+    title: "Gemeinwohl vs. Eigeninteresse",
+    options: [
+      ["common", "Gemeinwohl", "Ab 13 Stimmen erhalten die Top 5 den Gewinn und das Spiel gewinnt ein Preisgeld-Token"],
+      ["personal", "Eigeninteresse", "Du erhältst sofort +5 Siegpunkte"]
+    ]
+  },
+  5: {
+    title: "Vorteile",
+    options: [
+      ["no-minus", "Kein Minusbereich", "Deine Punktzahl kann nicht unter 0 sinken"],
+      ["same-bid", "Gleiches Gebot", "Beim Rechenturm darfst du dasselbe Gebot nennen"]
+    ]
+  },
+  6: {
+    title: "Mehr Zeit",
+    options: [
+      ["no-extra-time", "Nein", "Die Zeit bleibt unverändert"],
+      ["extra-time", "Ja", "Die Zeit wird um 20 Sekunden erhöht"]
+    ]
+  },
+  7: {
+    title: "Modus fürs Ausscheidungs-Duell",
+    options: [
+      ["nomination", "Nominierung", "Ab 12 Stimmen dürfen die Letztplatzierten einen höher platzierten Spieler herausfordern"],
+      ["ladder", "Treppen-System", "Ab 13 Stimmen müssen sich die Letztplatzierten von unten nach oben hocharbeiten"]
+    ]
+  }
+};
+
 const elements = {
   entryPanel: document.querySelector("#entry-panel"),
   lobbyPanel: document.querySelector("#lobby-panel"),
@@ -102,6 +160,12 @@ function saveHostState() {
       decision: lobbyState.decision,
       scores: lobbyState.scores,
       eventLog: lobbyState.eventLog,
+      teams: lobbyState.teams,
+      rectangleMode: lobbyState.rectangleMode,
+      prizeMission: lobbyState.prizeMission,
+      prizeTopFive: lobbyState.prizeTopFive,
+      memoryPokerExtraTime: lobbyState.memoryPokerExtraTime,
+      eliminationMode: lobbyState.eliminationMode,
       players: lobbyState.players.map(({ connectionId, connection, choice, ...player }) => ({
         ...player,
         choice
@@ -127,6 +191,12 @@ function getPublicState() {
     scores: lobbyState.scores,
     eventLog: lobbyState.eventLog,
     submissionCount: lobbyState.players.filter(player => player.choice).length,
+    teams: lobbyState.teams,
+    rectangleMode: lobbyState.rectangleMode,
+    prizeMission: lobbyState.prizeMission,
+    prizeTopFive: lobbyState.prizeTopFive,
+    memoryPokerExtraTime: lobbyState.memoryPokerExtraTime,
+    eliminationMode: lobbyState.eliminationMode,
     players: lobbyState.players.map(player => ({
       id: player.id,
       name: player.name,
@@ -152,7 +222,7 @@ function broadcastState() {
     send(connection, {
       type: "STATE_SYNC",
       state,
-      privateChoice: lobbyState.phase === "CHOICE_1" ? player?.choice || null : null
+      privateChoice: lobbyState.phase?.startsWith("CHOICE_") ? player?.choice || null : null
     });
   }
 }
@@ -221,8 +291,141 @@ function resolveChoiceOne() {
   showGame();
 }
 
+function startDecision(number) {
+  if (!DECISION_CONFIG[number] || !lobbyState) return;
+  lobbyState.phase = `CHOICE_${number}`;
+  lobbyState.decision = {
+    number,
+    title: DECISION_CONFIG[number].title,
+    deadline: Date.now() + 60 * 1000,
+    resolved: false,
+    result: null
+  };
+  lobbyState.scores ||= {};
+  lobbyState.eventLog ||= [];
+  for (const player of lobbyState.players) {
+    player.choice = null;
+    lobbyState.scores[player.id] ||= 0;
+  }
+  lobbyState.eventLog.push({ at: Date.now(), text: `Entscheidung ${number} wurde enthüllt: ${DECISION_CONFIG[number].title}.` });
+  saveHostState();
+  broadcastState();
+  showGame();
+}
+
+function resolveDecision() {
+  const number = lobbyState.decision?.number;
+  if (!number || lobbyState.decision.resolved) return;
+
+  const counts = {};
+  lobbyState.scores ||= {};
+  lobbyState.eventLog ||= [];
+
+  for (const player of lobbyState.players) {
+    lobbyState.scores[player.id] ||= 0;
+    if (player.choice) counts[player.choice] = (counts[player.choice] || 0) + 1;
+  }
+
+  if (number === 1) {
+    for (const player of lobbyState.players) {
+      if (player.choice === "confident") {
+        lobbyState.scores[player.id] += 2;
+        player.minigameOneAdvantage = "confident";
+      } else if (player.choice === "cautious") {
+        player.minigameOneAdvantage = "cautious";
+        player.cubesFirstErrorImmune = true;
+      }
+    }
+  } else if (number === 2) {
+    const teamPlayers = lobbyState.players.filter(player => String(player.choice || "").startsWith("team"));
+    const teamMode = teamPlayers.some(player => String(player.choice).endsWith("buzzer")) ? "buzzer" : "input";
+    lobbyState.rectangleMode = teamMode;
+    lobbyState.teams = [];
+    for (let index = 0; index < teamPlayers.length; index += 3) {
+      const members = teamPlayers.slice(index, index + 3);
+      if (members.length === 3) {
+        lobbyState.teams.push({
+          id: lobbyState.teams.length + 1,
+          memberIds: members.map(member => member.id),
+          captainId: members[0].id
+        });
+      }
+    }
+  } else if (number === 4) {
+    if ((counts.common || 0) >= 13) {
+      lobbyState.prizeMission = {
+        achieved: true,
+        token: "Token of Prize"
+      };
+      const topPlayers = [...lobbyState.players]
+        .sort((a, b) => (lobbyState.scores[b.id] || 0) - (lobbyState.scores[a.id] || 0))
+        .slice(0, 5);
+      lobbyState.prizeTopFive = topPlayers.map(player => player.id);
+    }
+    for (const player of lobbyState.players) {
+      if (player.choice === "personal") lobbyState.scores[player.id] += 5;
+    }
+  } else if (number === 5) {
+    for (const player of lobbyState.players) {
+      player.noMinus = player.choice === "no-minus";
+      player.equalBid = player.choice === "same-bid";
+    }
+  } else if (number === 6) {
+    lobbyState.memoryPokerExtraTime = (counts["extra-time"] || 0) >= 13;
+  } else if (number === 7) {
+    lobbyState.eliminationMode = (counts.nomination || 0) >= 12
+      ? "nomination"
+      : (counts.ladder || 0) >= 13
+        ? "ladder"
+        : "none";
+  }
+
+  lobbyState.decision.resolved = true;
+  lobbyState.decision.result = {
+    counts,
+    text: Object.entries(counts).map(([choice, count]) => `${choice}: ${count}`).join(", ")
+  };
+  lobbyState.eventLog.push({
+    at: Date.now(),
+    text: `Entscheidung ${number}: ${lobbyState.decision.result.text || "Keine Abgabe"}`
+  });
+  saveHostState();
+  broadcastState();
+  showGame();
+}
+
 function handleHostMessage(connection, data) {
   if (!data || typeof data !== "object") return;
+
+  if (data.type === "START_DECISION") {
+    if (lobbyState.phase !== "LOBBY") return;
+    const number = Number(data.number);
+    if (number >= 1 && number <= 7) startDecision(number);
+    return;
+  }
+
+  if (data.type === "SUBMIT_DECISION") {
+    if (!lobbyState.phase?.startsWith("CHOICE_") || lobbyState.decision?.resolved) return;
+    const number = lobbyState.decision.number;
+    const allowed = DECISION_CONFIG[number]?.options.map(option => option[0]) || [];
+    if (!allowed.includes(data.choice)) return;
+    if (lobbyState.decision.deadline && Date.now() > lobbyState.decision.deadline) {
+      send(connection, { type: "ERROR", code: "CHOICE_CLOSED", message: "Die Abgabefrist ist abgelaufen." });
+      return;
+    }
+    const player = lobbyState.players.find(item => item.id === connection.playerId);
+    if (!player) return;
+    player.choice = data.choice;
+    saveHostState();
+    broadcastState();
+    return;
+  }
+
+  if (data.type === "RESOLVE_DECISION") {
+    if (!lobbyState.phase?.startsWith("CHOICE_") || lobbyState.decision?.resolved) return;
+    resolveDecision();
+    return;
+  }
 
   if (data.type === "START_CHOICE_1") {
     if (lobbyState.phase !== "LOBBY") return;
@@ -321,7 +524,7 @@ function handleHostMessage(connection, data) {
       type: "WELCOME",
       playerId: player.id,
       state: getPublicState(),
-      privateChoice: lobbyState.phase === "CHOICE_1" ? player.choice || null : null
+      privateChoice: lobbyState.phase?.startsWith("CHOICE_") ? player.choice || null : null
     });
   }
 }
@@ -360,16 +563,18 @@ function renderGame() {
   if (!lobbyState) return;
   const decision = lobbyState.decision;
   const resolved = Boolean(decision?.resolved);
+  const number = decision?.number || 1;
+  const config = DECISION_CONFIG[number];
   elements.gameConnectionStatus.textContent = resolved
     ? "Aufgelöst"
-    : lobbyState.phase === "CHOICE_1"
-      ? "Entscheidung aktiv"
-      : lobbyState.phase;
+    : "Entscheidung aktiv";
   elements.choiceCard.hidden = !decision;
-  elements.gamePhaseLabel.textContent = resolved ? "Entscheidung 1 - Aufgelöst" : "Entscheidung 1";
-  elements.gameTitle.textContent = "Selbstbewusstsein vs. Vorsicht";
+  elements.gamePhaseLabel.textContent = resolved
+    ? `Entscheidung ${number} - Aufgelöst`
+    : `Entscheidung ${number}`;
+  elements.gameTitle.textContent = config?.title || "Entscheidung";
   elements.choiceDescription.textContent = resolved
-    ? `${decision.result.confidentCount} Spieler wählten Selbstbewusstsein, ${decision.result.cautiousCount} Spieler wählten Vorsicht.`
+    ? decision.result.text
     : "Entscheidet euch geheim. Die Auswahl bleibt bis zur Auflösung verborgen.";
 
   const connectedCount = lobbyState.players.filter(player => player.connected).length;
@@ -378,24 +583,28 @@ function renderGame() {
     : lobbyState.submissionCount || 0;
   elements.submissionCount.textContent = `${submissionCount} / ${connectedCount}`;
 
-  for (const button of elements.choiceOptions.querySelectorAll("button")) {
-    const choice = button.dataset.choice;
+  elements.choiceOptions.replaceChildren();
+  for (const [choice, title, detail] of config?.options || []) {
+    const button = document.createElement("button");
+    button.className = "choice-option";
+    button.dataset.choice = choice;
+    const strong = document.createElement("strong");
+    const span = document.createElement("span");
+    strong.textContent = resolved
+      ? `${title} - ${decision.result.counts[choice] || 0}`
+      : title;
+    span.textContent = detail;
+    button.append(strong, span);
     button.classList.toggle("selected", ownChoice === choice);
-    button.disabled = isHost ? resolved : resolved || lobbyState.phase !== "CHOICE_1";
-    if (resolved) {
-      const count = choice === "confident"
-        ? decision.result.confidentCount
-        : decision.result.cautiousCount;
-      const detail = choice === "confident"
-        ? `Selbstbewusstsein - ${count}`
-        : `Vorsicht - ${count}`;
-      button.querySelector("strong").textContent = detail;
-    }
+    button.disabled = resolved || lobbyState.phase !== `CHOICE_${number}`;
+    elements.choiceOptions.append(button);
   }
 
   elements.hostControls.classList.toggle("hidden", !isHost);
-  elements.resolveChoice.disabled = resolved;
-  elements.resolveChoice.textContent = resolved ? "Aufgelöst" : "Entscheidung auflösen";
+  elements.resolveChoice.textContent = resolved
+    ? (number < 7 ? "Nächste Entscheidung" : "Entscheidungen abgeschlossen")
+    : "Entscheidung auflösen";
+  elements.resolveChoice.disabled = resolved && number >= 7;
   elements.choiceTimer.textContent = resolved ? "Beendet" : formatRemaining(decision?.deadline);
 
   const sortedPlayers = [...lobbyState.players]
@@ -476,6 +685,12 @@ function createRoom(codeOverride = null) {
         decision: saved?.decision || null,
         scores: saved?.scores || {},
         eventLog: saved?.eventLog || [],
+        teams: saved?.teams || [],
+        rectangleMode: saved?.rectangleMode || null,
+        prizeMission: saved?.prizeMission || null,
+        prizeTopFive: saved?.prizeTopFive || [],
+        memoryPokerExtraTime: saved?.memoryPokerExtraTime || false,
+        eliminationMode: saved?.eliminationMode || null,
         players: saved?.players
           ? saved.players
           : [{
@@ -500,11 +715,11 @@ function createRoom(codeOverride = null) {
         hostPlayer.name = name;
         hostPlayer.host = true;
         hostPlayer.connected = true;
-        if (lobbyState.phase === "CHOICE_1") ownChoice = hostPlayer.choice || null;
+        if (lobbyState.phase?.startsWith("CHOICE_")) ownChoice = hostPlayer.choice || null;
       }
 
       elements.connectionStatus.textContent = "Verbunden";
-      if (lobbyState.phase === "CHOICE_1") {
+      if (lobbyState.phase?.startsWith("CHOICE_")) {
         showLobby(code);
         showGame();
       } else {
@@ -606,7 +821,7 @@ function handleClientMessage(data) {
     lobbyState = data.state;
     ownChoice = data.privateChoice || null;
     elements.connectionStatus.textContent = "Verbunden";
-    if (lobbyState.phase === "CHOICE_1") {
+    if (lobbyState.phase?.startsWith("CHOICE_")) {
       showGame();
     } else if (lobbyState.phase === "LOBBY") {
       elements.gamePanel.classList.add("hidden");
@@ -658,31 +873,14 @@ elements.copyCode.addEventListener("click", async () => {
 });
 elements.startGame.addEventListener("click", () => {
   if (!isHost) return;
-  lobbyState.phase = "CHOICE_1";
-  lobbyState.decision = {
-    number: 1,
-    title: "Selbstbewusstsein vs. Vorsicht",
-    deadline: Date.now() + 60 * 1000,
-    resolved: false,
-    result: null
-  };
-  lobbyState.scores ||= {};
-  lobbyState.eventLog ||= [];
-  for (const player of lobbyState.players) {
-    player.choice = null;
-    lobbyState.scores[player.id] ||= 0;
-  }
-  lobbyState.eventLog.push({ at: Date.now(), text: "Entscheidung 1 wurde enthüllt." });
-  saveHostState();
-  broadcastState();
-  showGame();
+  startDecision(1);
 });
 
 elements.choiceOptions.addEventListener("click", event => {
   const button = event.target.closest("[data-choice]");
   if (!button) return;
   const choice = button.dataset.choice;
-  if (lobbyState?.phase !== "CHOICE_1" || lobbyState.decision?.resolved) return;
+  if (!lobbyState?.phase?.startsWith("CHOICE_") || lobbyState.decision?.resolved) return;
 
   if (isHost) {
     const hostPlayer = lobbyState.players.find(player => player.host);
@@ -693,13 +891,18 @@ elements.choiceOptions.addEventListener("click", event => {
     broadcastState();
     renderGame();
   } else if (hostConnection) {
-    send(hostConnection, { type: "CHOICE_1", choice });
+    send(hostConnection, { type: "SUBMIT_DECISION", choice });
   }
 });
 
 elements.resolveChoice.addEventListener("click", () => {
   if (!isHost) return;
-  resolveChoiceOne();
+  if (lobbyState.decision?.resolved) {
+    const nextNumber = lobbyState.decision.number + 1;
+    if (nextNumber <= 7) startDecision(nextNumber);
+  } else {
+    resolveDecision();
+  }
 });
 
 elements.cancelChoice.addEventListener("click", () => {
